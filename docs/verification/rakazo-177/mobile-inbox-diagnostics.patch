@@ -1,0 +1,106 @@
+--- a/web/tests/e2e/rakazo-independent-inbox.spec.ts
++++ b/web/tests/e2e/rakazo-independent-inbox.spec.ts
+@@ -7,6 +7,14 @@
+ }) => {
+   test.setTimeout(120000);
+   const f = await botHandoffHttpFixture();
++  const diagnostics: string[] = [];
++  let deliberatelyOffline = false;
++  const observe = (page: import('@playwright/test').Page) => {
++    page.on('pageerror', e => diagnostics.push('pageerror: ' + e.message));
++    page.on('console', m => { if (m.type() === 'error' && !deliberatelyOffline) diagnostics.push('console: ' + m.text()); });
++    page.on('response', r => { if (r.url().startsWith(f.origin + '/api/') && r.status() >= 400) diagnostics.push('HTTP ' + r.status() + ' ' + new URL(r.url()).pathname); });
++    page.on('requestfailed', r => { if (!deliberatelyOffline && r.url().startsWith(f.origin + '/api/')) diagnostics.push('requestfailed: ' + new URL(r.url()).pathname); });
++  };
+   try {
+     await f.json(
+       await f.call('/api/config/system', 'PUT', { providerSetupSkipped: true }),
+@@ -25,7 +33,7 @@
+           })
+         ).status(),
+       ).toBe(200);
+-      const page = await context.newPage();
++      const page = await context.newPage(); observe(page);
+       const posts: string[] = [];
+       page.on('request', (r) => {
+         if (
+@@ -56,11 +64,13 @@
+       await expect(
+         page.getByRole('button', { name: 'Native fault team' }),
+       ).toBeVisible();
++      deliberatelyOffline = true;
+       await context.setOffline(true);
+       await expect(
+         page.getByRole('button', { name: 'Native fault team' }),
+       ).toHaveCount(0);
+       await context.setOffline(false);
++      deliberatelyOffline = false;
+       await expect(
+         page.getByRole('button', { name: 'Native fault team' }),
+       ).toBeVisible({ timeout: 20000 });
+@@ -92,6 +102,7 @@
+       await expect(page).toHaveURL(/\/inbox$/);
+       expect(posts).toEqual([]);
+       expect(f.requests).toHaveLength(0);
++      expect(diagnostics).toEqual([]);
+     } finally {
+       await context.close();
+     }
+@@ -106,7 +117,7 @@
+           })
+         ).status(),
+       ).toBe(200);
+-      const page = await desktop.newPage();
++      const page = await desktop.newPage(); observe(page);
+       const posts: string[] = [];
+       page.on('request', (r) => {
+         if (
+@@ -125,6 +136,7 @@
+       ).toBeVisible();
+       expect(posts).toEqual([]);
+       expect(f.requests).toHaveLength(0);
++      expect(diagnostics).toEqual([]);
+     } finally {
+       await desktop.close();
+     }
+@@ -138,6 +150,14 @@
+ }) => {
+   test.setTimeout(120000);
+   const f = await botHandoffHttpFixture();
++  const diagnostics: string[] = [];
++  let deliberatelyOffline = false;
++  const observe = (page: import('@playwright/test').Page) => {
++    page.on('pageerror', e => diagnostics.push('pageerror: ' + e.message));
++    page.on('console', m => { if (m.type() === 'error' && !deliberatelyOffline) diagnostics.push('console: ' + m.text()); });
++    page.on('response', r => { if (r.url().startsWith(f.origin + '/api/') && r.status() >= 400) diagnostics.push('HTTP ' + r.status() + ' ' + new URL(r.url()).pathname); });
++    page.on('requestfailed', r => { if (!deliberatelyOffline && r.url().startsWith(f.origin + '/api/')) diagnostics.push('requestfailed: ' + new URL(r.url()).pathname); });
++  };
+   try {
+     await f.json(
+       await f.call('/api/config/system', 'PUT', { providerSetupSkipped: true }),
+@@ -174,7 +194,7 @@
+           })
+         ).status(),
+       ).toBe(200);
+-      const ownerPage = await owner.newPage();
++      const ownerPage = await owner.newPage(); observe(ownerPage);
+       await ownerPage.goto(f.origin + '/bot-groups/' + group.groupId);
+       await ownerPage
+         .getByRole('button', { name: '群聊设置', exact: true })
+@@ -188,7 +208,7 @@
+       await expect(
+         ownerPage.getByText('mobile_member_172 · 成员', { exact: true }),
+       ).toBeVisible();
+-      const page = await member.newPage();
++      const page = await member.newPage(); observe(page);
+       await page.goto(f.origin + '/inbox');
+       const row = page.getByRole('button', {
+         name: 'Native fault team',
+@@ -227,6 +247,7 @@
+       await page.reload();
+       await expect(row).toHaveCount(0);
+       expect(f.requests).toHaveLength(0);
++      expect(diagnostics).toEqual([]);
+     } finally {
+       await owner.close();
+       await member.close();

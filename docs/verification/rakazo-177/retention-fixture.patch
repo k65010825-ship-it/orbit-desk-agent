@@ -1,0 +1,17 @@
+--- a/web/tests/e2e/rakazo-independent-retention.spec.ts
++++ b/web/tests/e2e/rakazo-independent-retention.spec.ts
+@@ -346,6 +346,14 @@
+           await expect(page.getByText(/untrusted reference data/)).toHaveCount(
+             0,
+           );
++          const retention = page.getByRole('region', { name: '子对话保留' });
++          await expect(retention).toBeVisible();
++          await retention.getByRole('button', { name: '归档对话', exact: true }).click();
++          await expect(retention.getByRole('status')).toHaveText('已归档对话。');
++          await expect(retention.getByText('已归档', { exact: true })).toBeVisible();
++          await retention.getByRole('button', { name: '保留对话', exact: true }).click();
++          await expect(retention.getByRole('status')).toHaveText('已保留对话。');
++          await expect(retention.getByText('已保留', { exact: true })).toBeVisible();
+           await page.getByText('工具回执', { exact: true }).click();
+           await expect(page.getByText('发送消息 · 已完成')).toBeVisible();
+           await expect(

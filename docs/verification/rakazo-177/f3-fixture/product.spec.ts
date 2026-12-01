@@ -1,0 +1,96 @@
+import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import path from 'node:path';
+import fs from 'node:fs';
+import { expect, test } from '@playwright/test';
+import { botHandoffHttpFixture } from '../../../tests/helpers/bot-handoff-http-fixture';
+
+test('compiled result and notification paths on desktop and phone (synthetic fixture)', async ({ browser }) => {
+  test.setTimeout(180000);
+  const f = await botHandoffHttpFixture(undefined, { MINICLAW_PERSONAL_GOALS:'true' });
+  const contexts: any[]=[];
+  try {
+    await f.json(await f.call('/api/config/system','PUT',{providerSetupSkipped:true}));
+    const opts=await f.json<{workspaces:{jid:string}[]}>(await f.call('/api/bot-groups/options'));
+    const jid=opts.workspaces[0].jid;
+    const password=`Fixture9!${randomUUID()}Aa`;
+    expect((await f.call('/api/admin/users','POST',{username:'f3_other',password,role:'member',must_change_password:false})).status).toBe(201);
+    await f.stop();
+    const out=execFileSync(process.execPath,['/tmp/opendot-247-seed.mjs',jid],{cwd:f.root,env:{...process.env,MINICLAW_PERSONAL_GOALS:'true',MINICLAW_DURABLE_RUNTIME:'true'},encoding:'utf8'});
+    const seed=JSON.parse(out.match(/F3_SEED:(\{[^\n]+\})/)![1]);
+    expect(seed.evidenceRows).toBe(1);
+    await f.start();
+    const result=`/api/results/${seed.resultArtifact}`;
+    const doc={version:1,title:'Synthetic F3 result',audience:'private',components:[{type:'text',text:'<script>window.__f3Injected=1</script> literal'},{type:'table',columns:['Metric','Value'],rows:[['Synthetic','42']]},{type:'chart',title:'Synthetic chart',labels:['A'],series:[{name:'Series',values:[2]}]},{type:'reference',label:'Reference',excerpt:'Synthetic reference'},{type:'attachment',label:'Evidence file',artifactId:seed.attachment}]};
+    const req={expectedRevision:0,requestId:randomUUID(),document:doc};
+    const firstWrite = await f.call(result,'PUT',req);
+    if (firstWrite.status !== 201) {
+      const src=await f.call(result); const detail=await f.call(`/api/goals/${seed.goalId}`);
+      const probe=new DatabaseSync(path.join(f.root,'data/db/messages.db'),{readOnly:true});
+      console.log('F3_FIXTURE_DIAGNOSTIC',JSON.stringify({seed,writeBody:await firstWrite.clone().text(),group:probe.prepare('SELECT jid,created_by,is_home FROM registered_groups WHERE jid=?').get(seed.jid),goalTasks:probe.prepare('SELECT * FROM personal_goal_tasks WHERE goal_id=?').all(seed.goalId),artifactFile:fs.existsSync(path.join(f.root,'data/db/private-artifacts',seed.resultArtifact+'.txt')),sourceStatus:src.status,source:await src.text(),goalStatus:detail.status,goal:await detail.text(),runtime:probe.prepare('SELECT state,goal_id,owner_user_id,workspace_jid FROM product_session_runtimes WHERE session_id=?').get(seed.sessionId),task:probe.prepare('SELECT id,created_by,chat_jid,status,deleted_at FROM scheduled_tasks WHERE id=?').get(seed.taskId),run:probe.prepare('SELECT id,task_id,status,definition_snapshot FROM task_runs WHERE id=?').get(seed.runId),approval:probe.prepare('SELECT id,state,goal_id,task_id,run_id,session_id FROM product_approvals WHERE id=?').get(seed.resultArtifact)})); probe.close();
+    }
+    expect(firstWrite.status).toBe(201);
+    expect((await f.call(result,'PUT',req)).status).toBe(200);
+    expect((await f.call(result,'PUT',{...req,requestId:randomUUID()})).status).toBe(409);
+    const doc2={...doc,title:'Synthetic F3 result v2'};
+    expect((await f.call(result,'PUT',{expectedRevision:1,requestId:randomUUID(),document:doc2})).status).toBe(201);
+    const older=await f.json<any>(await f.call(result+'?revision=1'));
+    expect(older.result.revision).toBe(1);
+    const download=await f.call(`${result}/attachments/${seed.attachment}?revision=1`);
+    expect(download.status).toBe(200);
+    expect(download.headers.get('content-security-policy')).toContain("default-src 'none'");
+    expect(await download.text()).toBe('Synthetic attachment content');
+    const other=await fetch(f.origin+'/api/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'f3_other',password})});
+    const cookie=other.headers.get('set-cookie')!.split(';')[0];
+    expect((await fetch(f.origin+result,{headers:{cookie}})).status).toBe(404);
+    expect((await fetch(f.origin+`${result}/attachments/${seed.attachment}?revision=1`,{headers:{cookie}})).status).toBe(404);
+    const notices=await f.json<any>(await f.call('/api/important-notifications'));
+    const approvalNotices=notices.notifications.filter((x:any)=>x.kind==='approval_pending' && [seed.pending1,seed.pending2].some((id:string)=>x.id.includes(id)));
+    expect(approvalNotices).toHaveLength(2);
+    expect(new Set(approvalNotices.map((x:any)=>x.id)).size).toBe(2);
+    for (const viewport of [{width:1440,height:900},{width:390,height:844}]) {
+      const ctx=await browser.newContext({viewport,isMobile:viewport.width===390,hasTouch:viewport.width===390}); contexts.push(ctx);
+      await ctx.request.post(f.origin+'/api/auth/login',{data:f.credentials});
+      const page=await ctx.newPage();
+      await page.goto(`${f.origin}/goals`);
+      const notifications=page.getByRole('region',{name:'重要通知'});
+      await expect(notifications.getByText('审批编号：'+seed.pending1)).toBeVisible({timeout:20000});
+      await expect(notifications.getByText('审批编号：'+seed.pending2)).toBeVisible();
+      await expect(notifications.getByRole('link',{name:'查看审批'}).first()).toHaveAttribute('href',new RegExp(encodeURIComponent(seed.sessionId)));
+      await notifications.getByRole('link',{name:'查看审批'}).first().click();
+      await expect(page).toHaveURL(new RegExp(encodeURIComponent(seed.sessionId)));
+      await page.goto(`${f.origin}/goals?goal=${encodeURIComponent(seed.goalId)}`);
+      const results=page.getByRole('region',{name:'成果回执'});
+      await expect(results).toBeVisible({timeout:20000});
+      await results.getByRole('button',{name:'查看成果'}).click();
+      await expect(results.getByText('Synthetic F3 result v2')).toBeVisible();
+      await expect(results.getByText('<script>window.__f3Injected=1</script> literal')).toBeVisible();
+      expect(await page.evaluate(()=>(window as any).__f3Injected ?? null)).toBeNull();
+      await expect(results.getByRole('img',{name:'Synthetic chart'})).toBeVisible();
+      await expect(results.getByRole('link',{name:'Evidence file'})).toBeVisible();
+      await results.getByRole('button',{name:'上一版本'}).click();
+      await expect(results.getByText('Synthetic F3 result',{exact:true})).toBeVisible();
+      await page.reload();
+      await results.getByRole('button',{name:'查看成果'}).click();
+      await expect(results.getByText('Synthetic F3 result v2')).toBeVisible();
+      await ctx.close(); contexts.pop();
+    }
+    const revokeCtx=await browser.newContext(); contexts.push(revokeCtx);
+    await revokeCtx.request.post(f.origin+'/api/auth/login',{data:f.credentials});
+    const revokePage=await revokeCtx.newPage();
+    await revokePage.goto(`${f.origin}/goals?goal=${encodeURIComponent(seed.goalId)}`);
+    const revokeResults=revokePage.getByRole('region',{name:'成果回执'});
+    await revokeResults.getByRole('button',{name:'查看成果'}).click();
+    await expect(revokeResults.getByText('Synthetic F3 result v2')).toBeVisible();
+    const sqlite=new DatabaseSync(path.join(f.root,'data/db/messages.db'));
+    const otherId=(sqlite.prepare("SELECT id FROM users WHERE username='f3_other'").get() as {id:string}).id;
+    sqlite.prepare('UPDATE registered_groups SET created_by=? WHERE jid=?').run(otherId,jid); sqlite.close();
+    await revokeResults.getByRole('button',{name:'查看成果'}).click();
+    await expect(revokeResults.getByRole('alert')).toHaveText('成果不可访问，请检查权限后重试。');
+    await expect(revokeResults.getByText('Synthetic F3 result v2')).toHaveCount(0);
+    expect((await f.call(result)).status).toBe(404);
+    expect((await f.call(`${result}/attachments/${seed.attachment}?revision=1`)).status).toBe(404);
+    expect(f.requests).toHaveLength(0);
+  } finally { for(const c of contexts) await c.close(); await f.dispose(); }
+});

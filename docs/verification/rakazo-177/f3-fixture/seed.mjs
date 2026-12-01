@@ -1,0 +1,36 @@
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+const db = await import('/work/opendot/dist/db.js');
+const goals = await import('/work/opendot/dist/personal-agent/goal-store.js');
+const automatic = await import('/work/opendot/dist/personal-agent/automatic-goal.js');
+const approvals = await import('/work/opendot/dist/personal-agent/approval-store.js');
+const artifacts = await import('/work/opendot/dist/personal-agent/artifact-effect.js');
+const require = createRequire('/work/opendot/package.json');
+const Database = require('better-sqlite3');
+const [jid] = process.argv.slice(2);
+db.initDatabase();
+const owner = db.getUserByUsername('bot_fault_owner').id;
+const folder = db.getRegisteredGroup(jid).folder;
+const now = new Date().toISOString();
+const goal = goals.createPersonalGoal(owner, randomUUID(), { workspace_jid:jid, objective:'Synthetic F3 evidence', completion_criteria:['Evidence'], budget_max_runs:2 }, goal => automatic.provisionAutomaticGoal(goal, 'node-durable'));
+const taskId = goals.listPersonalGoalTaskIds(owner, goal.id)[0];
+const task = db.getTaskById(taskId);
+const run = db.createTaskRun({task,triggerType:'manual'}).run;
+const claim = db.claimNextTaskRun('fixture',60000);
+db.markTaskRunExecutionStarted(claim.id,claim.lease_owner,claim.lease_token);
+function artifact(toolId, content) {
+  const row=approvals.requestArtifactApproval(goal.session_id,toolId,content,{goalId:goal.id,taskId,runId:run.id});
+  approvals.decideProductApproval(owner,row.id,row.parameters_digest,'approve',randomUUID());
+  artifacts.executeApprovedArtifact(row.id,owner,()=>{});
+  return row.id;
+}
+const resultArtifact=artifact(1,'Synthetic source text');
+const attachment=artifact(2,'Synthetic attachment content');
+const pending1=approvals.requestArtifactApproval(goal.session_id,3,'First synthetic approval',{goalId:goal.id,taskId,runId:run.id}).id;
+const pending2=approvals.requestArtifactApproval(goal.session_id,4,'Second synthetic approval',{goalId:goal.id,taskId,runId:run.id}).id;
+const sqlite=new Database('data/db/messages.db');
+const evidence=JSON.stringify([{artifact_id:resultArtifact,content_digest:'fixture',criteria_matches:[true]}]);
+const updated=sqlite.prepare('UPDATE goal_execution_contexts SET evidence=? WHERE run_id=?').run(evidence,run.id).changes;
+sqlite.close();
+db.closeDatabase();
+process.stdout.write('\nF3_SEED:'+JSON.stringify({owner,jid,folder,goalId:goal.id,sessionId:goal.session_id,taskId,runId:run.id,resultArtifact,attachment,pending1,pending2,evidenceRows:updated})+'\n');

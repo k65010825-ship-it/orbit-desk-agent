@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>OpenDot shell token preview</title>
+    <link rel="stylesheet" href="../../web/src/styles/product.css" />
+    <link
+      rel="stylesheet"
+      href="../../web/src/features/rakazo-shell/tokens.css"
+    />
+    <script>
+      if (new URLSearchParams(location.search).get('theme') === 'dark')
+        document.documentElement.classList.add('dark');
+    </script>
+    <style>
+      body {
+        margin: 0;
+        font:
+          16px system-ui,
+          sans-serif;
+      }
+      .preview {
+        min-height: 100vh;
+        box-sizing: border-box;
+        padding: 32px;
+        background: var(--rakazo-surface);
+        color: var(--rakazo-text);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: var(--rakazo-space-4);
+      }
+      .tile {
+        padding: var(--rakazo-space-4);
+        border: 1px solid var(--rakazo-border);
+        background: var(--rakazo-sidebar);
+        border-radius: 8px;
+      }
+      .swatch {
+        height: 60px;
+        border: 1px solid var(--rakazo-border);
+        border-radius: 4px;
+      }
+      code {
+        font-size: var(--rakazo-text-body);
+        overflow-wrap: anywhere;
+      }
+      p {
+        color: var(--rakazo-muted-text);
+      }
+      button {
+        border: 2px solid var(--rakazo-focus);
+        background: var(--rakazo-surface);
+        color: var(--rakazo-text);
+        padding: var(--rakazo-space-2) var(--rakazo-space-4);
+        border-radius: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="rakazo-shell preview">
+      <h1>OpenDot shell token preview</h1>
+      <p>
+        Semantic aliases on the existing OpenDot theme. This is a fixture, not a
+        product page.
+      </p>
+      <div class="grid">
+        <div class="tile">
+          <div class="swatch" style="background: var(--rakazo-surface)"></div>
+          <code>--rakazo-surface</code>
+        </div>
+        <div class="tile">
+          <div class="swatch" style="background: var(--rakazo-sidebar)"></div>
+          <code>--rakazo-sidebar</code>
+        </div>
+        <div class="tile">
+          <div class="swatch" style="background: var(--rakazo-border)"></div>
+          <code>--rakazo-border</code>
+        </div>
+        <div class="tile">
+          <strong>Primary text</strong>
+          <p>Muted text</p>
+          <code>--rakazo-text / --rakazo-muted-text</code>
+        </div>
+        <div class="tile">
+          <button>Focus color</button>
+          <p><code>--rakazo-focus</code></p>
+        </div>
+        <div class="tile">
+          <strong>Spacing and type</strong>
+          <p><code>0.25 / 0.5 / 0.75 / 1rem · 0.875rem</code></p>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

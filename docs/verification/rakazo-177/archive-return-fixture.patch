@@ -1,0 +1,251 @@
+--- a/web/tests/e2e/rakazo-independent-archive-return.spec.ts
++++ b/web/tests/e2e/rakazo-independent-archive-return.spec.ts
+@@ -17,6 +17,7 @@
+   const repo = path.resolve('..');
+   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'thread-ui-product-'));
+   let parentId = '';
++  let raceChildId = '';
+   let releaseHold!: () => void;
+   const hold = new Promise<void>((resolve) => {
+     releaseHold = resolve;
+@@ -31,9 +32,11 @@
+     const child =
+       user.includes('child task alpha') || user.includes('child task beta');
+     const hasTool = body.messages.some((m) => m.role === 'tool');
+-    if (child && user.includes('Hold this followup')) await hold;
+-    const delta =
+-      child && !hasTool
++    if (user.includes('Hold this followup')) await hold;
++    const isRaceMessage = !child && user.includes('Queue passive race message') && !JSON.stringify(body.messages).includes('race-passive-call');
++    const delta = isRaceMessage
++      ? { role: 'assistant', tool_calls: [{ index: 0, id: 'race-passive-call', type: 'function', function: { name: 'send_message', arguments: JSON.stringify({ target_session_id: raceChildId, content: 'Synthetic pending inbox message' }) } }] }
++      : child && !hasTool
+         ? {
+             role: 'assistant',
+             tool_calls: [
+@@ -261,189 +264,6 @@
+     } finally {
+       await other.close();
+     }
+-    for (const mobile of [false, true])
+-      for (const theme of ['light', 'dark'] as const) {
+-        const context = await browser.newContext({
+-          viewport: mobile
+-            ? { width: 390, height: 844 }
+-            : { width: 1440, height: 900 },
+-          isMobile: mobile,
+-          hasTouch: mobile,
+-          colorScheme: theme,
+-        });
+-        try {
+-          expect(
+-            (
+-              await context.request.post(origin + '/api/auth/login', {
+-                data: { username: 'thread_fixture', password },
+-              })
+-            ).status(),
+-          ).toBe(200);
+-          const page = await context.newPage();
+-          await page.addInitScript(() =>
+-            localStorage.setItem('miniclaw-theme', 'system'),
+-          );
+-          const failures: string[] = [];
+-          page.on('pageerror', (error) => failures.push(error.message));
+-          page.on('console', (message) => {
+-            if (message.type() === 'error')
+-              failures.push(`console: ${message.text()}`);
+-          });
+-          page.on('response', (response) => {
+-            if (
+-              response.status() >= 400 &&
+-              new URL(response.url()).pathname.startsWith('/api/')
+-            )
+-              failures.push(
+-                `${response.status()} ${new URL(response.url()).pathname}`,
+-              );
+-          });
+-          await page.goto(
+-            `${origin}/chat/${groups[jid].folder}?agent=${encodeURIComponent(parentId)}`,
+-          );
+-          await expect(
+-            page.getByRole('region', { name: '子对话' }),
+-          ).toBeVisible({ timeout: 30000 });
+-          await expect(
+-            page.getByRole('button', { name: /子对话 1/ }),
+-          ).toBeVisible();
+-          await expect(
+-            page.getByRole('button', { name: /子对话 2/ }),
+-          ).toBeVisible();
+-          const input = page.getByPlaceholder('输入消息...');
+-          await input.fill('draft remains');
+-          await page
+-            .getByRole('button', { name: /查看消息/ })
+-            .first()
+-            .click();
+-          await expect(
+-            page.getByText('Synthetic child update').first(),
+-          ).toBeVisible();
+-          const parentTimeline = page.locator(
+-            '[data-conversation-timeline]:visible',
+-          );
+-          // Allow the initial history hydration and its bottom-follow animation to settle.
+-          await page.waitForTimeout(800);
+-          await parentTimeline.evaluate((el) => {
+-            el.scrollTop = 120;
+-          });
+-          await expect
+-            .poll(() => parentTimeline.evaluate((el) => el.scrollTop))
+-            .toBe(120);
+-          await page.waitForTimeout(100);
+-          const priorScroll = await parentTimeline.evaluate(
+-            (el) => el.scrollTop,
+-          );
+-          await page.getByRole('button', { name: /子对话 1/ }).click();
+-          await expect(
+-            page.getByRole('navigation', { name: '会话路径' }),
+-          ).toBeVisible();
+-          await expect(
+-            page
+-              .locator('[data-conversation-canvas]:visible')
+-              .getByText('Synthetic child result'),
+-          ).toBeVisible();
+-          await expect(page.getByText(/untrusted reference data/)).toHaveCount(
+-            0,
+-          );
+-          await page.getByText('工具回执', { exact: true }).click();
+-          await expect(page.getByText('发送消息 · 已完成')).toBeVisible();
+-          await expect(
+-            page.locator('[data-composer-dock]:visible'),
+-          ).toHaveCount(1);
+-          const childInput = page.getByLabel('给子对话追加指令');
+-          await childInput.focus();
+-          await expect(childInput).toBeFocused();
+-          const dock = page.locator(
+-            '[data-conversation-canvas]:visible [data-composer-dock]',
+-          );
+-          const dimensions = await dock.evaluate((el) => ({
+-            bottom: el.getBoundingClientRect().bottom,
+-            canvasBottom: el
+-              .closest('[data-conversation-canvas]')!
+-              .getBoundingClientRect().bottom,
+-          }));
+-          expect(
+-            dimensions.canvasBottom - dimensions.bottom,
+-          ).toBeLessThanOrEqual(16);
+-          if (mobile) {
+-            for (const target of [
+-              page.getByRole('button', { name: 'Parent', exact: true }),
+-              page.getByRole('button', { name: '发送', exact: true }),
+-            ]) {
+-              const box = (await target.boundingBox())!;
+-              expect(box.width).toBeGreaterThanOrEqual(44);
+-              expect(box.height).toBeGreaterThanOrEqual(44);
+-            }
+-            await page.evaluate(() => {
+-              Object.defineProperty(visualViewport!, 'height', {
+-                configurable: true,
+-                value: innerHeight - 300,
+-              });
+-              visualViewport!.dispatchEvent(new Event('resize'));
+-            });
+-            await expect
+-              .poll(async () =>
+-                Math.round(
+-                  (await dock.boundingBox())!.y +
+-                    (await dock.boundingBox())!.height,
+-                ),
+-              )
+-              .toBe(Math.round(dimensions.bottom - 300));
+-            await page.evaluate(() => {
+-              delete (visualViewport as unknown as Record<string, unknown>)
+-                .height;
+-              visualViewport!.dispatchEvent(new Event('resize'));
+-            });
+-          }
+-          await page.screenshot({
+-            path: test
+-              .info()
+-              .outputPath(
+-                `thread-product-${mobile ? 'mobile' : 'desktop'}-${theme}.png`,
+-              ),
+-          });
+-          await page.getByRole('button', { name: 'Parent' }).click();
+-          await expect(
+-            page.getByRole('navigation', { name: '会话路径' }),
+-          ).toHaveCount(0);
+-          await expect(input).toBeVisible();
+-          await expect(input).toHaveValue('draft remains');
+-          await expect(
+-            page.getByRole('button', { name: /子对话 1/ }),
+-          ).toBeFocused();
+-          await expect
+-            .poll(async () =>
+-              Math.abs(
+-                (await parentTimeline.evaluate((el) => el.scrollTop)) -
+-                  priorScroll,
+-              ),
+-            )
+-            .toBeLessThanOrEqual(3);
+-          await page.reload();
+-          await expect(
+-            page.getByRole('region', { name: '子对话' }),
+-          ).toBeVisible();
+-          if (!mobile && theme === 'light') {
+-            await page.evaluate(() => {
+-              window.dispatchEvent(new Event('offline'));
+-              window.dispatchEvent(new Event('online'));
+-            });
+-            const toggles = page.getByRole('button', { name: /查看消息/ });
+-            await expect(toggles).toHaveCount(2);
+-            await toggles.nth(0).click();
+-            await toggles.nth(0).click();
+-            await expect(
+-              page
+-                .locator('section[aria-label="子对话"] li li')
+-                .filter({ hasText: 'Synthetic child update' }),
+-            ).toHaveCount(2);
+-          }
+-          expect(failures).toEqual([]);
+-        } finally {
+-          await context.close();
+-        }
+-      }
+     // Exercise explicit user followup and the precise stop on the same actual child.
+     const controlContext = await browser.newContext();
+     try {
+@@ -455,11 +275,32 @@
+         `${origin}/chat/${groups[jid].folder}?agent=${encodeURIComponent(parentId)}`,
+       );
+       await page.getByRole('button', { name: /子对话 1/ }).click();
++      const targetId = (await request(base)).body.tree.threads[0].thread_id;
++      raceChildId = targetId;
++      const retention = page.getByRole('region', { name: '子对话保留' });
++      await retention.getByRole('button', { name: '归档对话', exact: true }).click();
++      await expect.poll(async () => {
++        const target = (await request(base)).body.tree?.threads?.find((t: any) => t.thread_id === targetId);
++        return target?.helper?.archived === true;
++      }, { timeout: 20000 }).toBe(true);
++      await page.getByRole('button', { name: 'Parent', exact: true }).click();
++      const children = page.getByRole('region', { name: '子对话' });
++      const archived = children.getByRole('button', { name: /已归档（1）/ });
++      await expect(archived).toBeVisible();
++      await expect(archived).toHaveAttribute('aria-expanded', 'false');
++      await expect(children.getByRole('button', { name: /子对话 1/ })).toHaveCount(0);
++      const parentInput = await request('/api/messages', 'POST', { chatJid: jid, agentId: parentId, requestId: randomUUID(), content: 'Queue passive race message', followUpBehavior: 'queue' });
++      expect(parentInput.response.status).toBe(200);
++      await expect.poll(async () => {
++        const target = (await request(base)).body.tree?.threads?.find((t: any) => t.thread_id === targetId);
++        return target?.helper?.retention === 'archived' && target?.helper?.revision === 1 && target?.helper?.archived === false;
++      }, { timeout: 20000 }).toBe(true);
++      await expect(children.getByRole('button', { name: /子对话 1/ })).toBeVisible({ timeout: 20000 });
++      await expect(archived).toHaveCount(0);
++      await page.getByRole('button', { name: /子对话 1/ }).click();
+       await page.getByLabel('给子对话追加指令').fill('Hold this followup');
+       await page.getByRole('button', { name: '发送', exact: true }).click();
+-      await expect(page.getByText(/追加指令已(排队|提交|完成)/)).toBeVisible({
+-        timeout: 30000,
+-      });
++      await expect(page.getByText(/追加指令已(排队|提交|完成)/)).toBeVisible({ timeout: 30000 });
+       await expect(
+         page.getByRole('button', { name: '停止', exact: true }),
+       ).toBeVisible({ timeout: 30000 });

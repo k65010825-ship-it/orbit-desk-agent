@@ -1,0 +1,9 @@
+# Mobile inbox product wiring (#172)
+
+Behind `VITE_RAKAZO_SHELL=true`, mobile widths below the shared 768px breakpoint mount the #173 inbox in AppLayout and keep it mounted while navigating between list and conversation. `/inbox` is a stable list route at all widths. Resizing retains search and selected row without opening a conversation; the legacy shell shows an explicit navigation link on this route. The mobile header returns there from private and Group chats. Selection of a Dot uses the existing `/bots?profile=` resolver and authorized `chat-entry`; Group selection uses its existing route.
+
+The adapter projects only owner-filtered profile metadata and the server-authorized `/api/bot-groups` list. Group results are cleared on disconnect, revocation, account change, and before each revalidation. Generation and current-owner checks fence stale responses. It does not use the workspace store as a source of Group ACL, infer unread counts, create a task, or move socket ownership. Create delegates to the existing creation dialog. Search and scroll are component presentation state and are discarded on account change.
+
+The product test uses a disposable HTTP/SQLite server and synthetic inference. It covers entry, back, retained search, disconnect/reconnect, zero automatic submission, a real member invitation and revocation, and account switches followed by reload. The test does not establish physical-device behavior, an upstream screenshot match, or real model/Cloud acceptance. Draft/keyboard work remains with #173. This wiring depends on #171 and #185 and must be rebased after both land.
+
+In an open Child view, the mobile header first returns to the Parent rather than discarding the conversation route. The actual Node Durable parent/child product test checks that transition along with retained Parent draft and scroll using a local synthetic model.

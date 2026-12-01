@@ -1,0 +1,39 @@
+--- a/web/tests/e2e/rakazo-independent-child-draft.spec.ts
++++ b/web/tests/e2e/rakazo-independent-child-draft.spec.ts
+@@ -352,6 +352,18 @@
+             page.locator('[data-composer-dock]:visible'),
+           ).toHaveCount(1);
+           const childInput = page.getByLabel('给子对话追加指令');
++          if (!mobile && theme === 'light') {
++            const childPosts: string[] = [];
++            page.on('request', request => {
++              if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/followup')) childPosts.push(request.url());
++            });
++            await childInput.fill('Synthetic child draft, not submitted');
++            await page.getByRole('button', { name: 'Parent', exact: true }).click();
++            await page.getByRole('button', { name: /子对话 1/ }).click();
++            await expect(childInput).toHaveValue('Synthetic child draft, not submitted');
++            expect(childPosts).toEqual([]);
++            await childInput.fill('');
++          }
+           await childInput.focus();
+           await expect(childInput).toBeFocused();
+           const dock = page.locator(
+@@ -403,16 +415,7 @@
+                 `thread-product-${mobile ? 'mobile' : 'desktop'}-${theme}.png`,
+               ),
+           });
+-          if (
+-            mobile &&
+-            (await page.locator('[data-shell-variant="rakazo"]').count())
+-          ) {
+-            await page
+-              .getByRole('button', { name: 'Dot 和对话', exact: true })
+-              .click();
+-          } else {
+-            await page.getByRole('button', { name: 'Parent' }).click();
+-          }
++          await page.getByRole('button', { name: 'Parent' }).click();
+           await expect(
+             page.getByRole('navigation', { name: '会话路径' }),
+           ).toHaveCount(0);

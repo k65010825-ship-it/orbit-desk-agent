@@ -1,0 +1,26 @@
+diff --git a/web/tests/e2e/product-session-continuity.spec.ts b/web/tests/e2e/product-session-continuity.spec.ts
+index 35860b42..bc8d0ba4 100644
+--- a/web/tests/e2e/product-session-continuity.spec.ts
++++ b/web/tests/e2e/product-session-continuity.spec.ts
+@@ -121,7 +121,13 @@ test('two independent logins reconcile a Durable product Session and observe det
+     hasTouch: true,
+   });
+   const collaborationResponses: { path: string; status: number }[] = [];
++  const runtimeRequests: { client: string; path: string; time: number }[] = [];
+   for (const context of [desktop, mobile]) {
++    const client = context === desktop ? 'desktop' : 'mobile';
++    context.on('request', request => {
++      const url = new URL(request.url());
++      if (request.method() === 'GET' && /\/sessions\/[^/]+\/runtime$/.test(url.pathname)) runtimeRequests.push({ client, path: url.pathname, time: Date.now() });
++    });
+     context.on('response', (response) => {
+       const url = new URL(response.url());
+       if (url.pathname.includes('/collaboration')) {
+@@ -1036,6 +1042,7 @@ test('two independent logins reconcile a Durable product Session and observe det
+     }
+     fs.rmSync(root, { recursive: true, force: true });
+     await delay(0);
++    await test.info().attach('runtime-get-requests', { body: Buffer.from(JSON.stringify(runtimeRequests, null, 2)), contentType: 'application/json' });
+     await test.info().attach('collaboration-http-responses', {
+       body: Buffer.from(JSON.stringify(collaborationResponses, null, 2)),
+       contentType: 'application/json',

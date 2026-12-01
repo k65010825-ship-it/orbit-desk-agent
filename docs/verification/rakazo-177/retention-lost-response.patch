@@ -1,0 +1,29 @@
+--- a/web/tests/e2e/rakazo-independent-retention.spec.ts
++++ b/web/tests/e2e/rakazo-independent-retention.spec.ts
+@@ -286,7 +286,7 @@
+           const failures: string[] = [];
+           page.on('pageerror', (error) => failures.push(error.message));
+           page.on('console', (message) => {
+-            if (message.type() === 'error')
++            if (message.type() === 'error' && !message.text().includes('net::ERR_FAILED'))
+               failures.push(`console: ${message.text()}`);
+           });
+           page.on('response', (response) => {
+@@ -348,8 +348,17 @@
+           );
+           const retention = page.getByRole('region', { name: '子对话保留' });
+           await expect(retention).toBeVisible();
++          let archiveDispatches = 0;
++          await page.route('**/retention', async route => {
++            archiveDispatches++;
++            const result = await route.fetch();
++            expect(result.status()).toBe(200);
++            await route.abort('failed');
++          });
+           await retention.getByRole('button', { name: '归档对话', exact: true }).click();
+           await expect(retention.getByRole('status')).toHaveText('已归档对话。');
++          expect(archiveDispatches).toBe(1);
++          await page.unroute('**/retention');
+           await expect(retention.getByText('已归档', { exact: true })).toBeVisible();
+           await retention.getByRole('button', { name: '保留对话', exact: true }).click();
+           await expect(retention.getByRole('status')).toHaveText('已保留对话。');

@@ -1,0 +1,71 @@
+/* Semantic aliases to OpenDot's existing light/dark theme; no upstream asset copied. */
+.rakazo-shell {
+  --rakazo-surface: var(--background);
+  --rakazo-text: var(--foreground);
+  --rakazo-muted-text: var(--muted-foreground);
+  --rakazo-border: var(--border);
+  --rakazo-sidebar: var(--sidebar-background);
+  --rakazo-focus: var(--ring);
+  --rakazo-space-1: 0.25rem;
+  --rakazo-space-2: 0.5rem;
+  --rakazo-space-3: 0.75rem;
+  --rakazo-space-4: 1rem;
+  --rakazo-text-body: 0.875rem;
+}
+
+/* The new rail remains scoped to the opt-in shell and existing theme tokens. */
+.rakazo-shell .product-sidebar-nav {
+  gap: var(--rakazo-space-1);
+}
+.rakazo-shell .product-brand {
+  margin-bottom: var(--rakazo-space-3);
+}
+.rakazo-shell .rakazo-sidebar-search {
+  display: flex;
+  align-items: center;
+  gap: var(--rakazo-space-2);
+  min-width: 0;
+  flex: 1;
+  min-height: 44px;
+  color: var(--rakazo-muted-text);
+}
+.rakazo-shell .rakazo-sidebar-search input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  color: var(--rakazo-text);
+  outline: none;
+}
+.rakazo-shell .rakazo-sidebar-search:focus-within {
+  outline: 2px solid var(--rakazo-focus);
+  outline-offset: 2px;
+  border-radius: var(--radius-control);
+}
+.rakazo-shell .rakazo-sidebar-search button {
+  display: grid;
+  place-items: center;
+  min-width: 32px;
+  min-height: 32px;
+}
+
+/* Align the reading column to OpenDot's existing 800px Composer maximum. */
+.rakazo-shell .conversation-transcript-content {
+  max-width: 800px;
+}
+@media (min-width: 1101px) {
+  .rakazo-shell .group-timeline {
+    padding-inline: max(24px, calc((100% - 800px) / 2));
+  }
+}
+
+/* The desktop private context panel reserves space beside the Composer. */
+@media (min-width: 1101px) {
+  .rakazo-shell:has(> .product-context) .product-shell-body {
+    margin-right: 320px;
+  }
+  .rakazo-shell
+    .private-conversation:has(> .private-context[aria-hidden='false'])
+    > div:first-child {
+    margin-right: 320px;
+  }
+}

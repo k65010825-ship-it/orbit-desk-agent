@@ -1,0 +1,5 @@
+# B2 message details
+
+In the opt-in shell, completed workflow cards and existing thinking content are disclosed inside the existing message details sheet instead of being repeated inline. Failed, stopped, and unknown workflow states remain inline, so a non-success outcome is not hidden. Existing message identity, content, attachments, Markdown, approvals, Stop, and authority remain unchanged. The legacy shell retains its previous placement. Unknown workflow status is labeled “状态待核对” in both shells rather than “执行中”.
+
+`b2-message-details.spec.ts` is a synthetic component fixture, not a real model or authority test. It checks custom Dot name, message body, visible failed/unknown states, completed process and thinking disclosure, keyboard dismissal and focus return at 390px and 1440px in both shell variants. Existing `conversation-shell.spec.ts` was also run with real HTTP/SQLite and synthetic inference in both variants. Upstream matching-state screenshots, real model/device/Cloud and complete B2 acceptance remain pending.

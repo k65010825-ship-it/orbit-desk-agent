@@ -1,0 +1,43 @@
+--- /dev/null
++++ b/tests/computer-get-compiled-http.test.ts
+@@ -0,0 +1,40 @@
++import { randomUUID } from 'node:crypto';
++import { DatabaseSync } from 'node:sqlite';
++import path from 'node:path';
++import { expect, test } from 'vitest';
++import { botHandoffHttpFixture } from './helpers/bot-handoff-http-fixture.js';
++
++test('compiled Computer GET is owner-scoped and inert for an unconfigured private session', async () => {
++  const f = await botHandoffHttpFixture(undefined, { MINICLAW_DEVICE_NODES: 'false', MINICLAW_PI_MCP: 'false' });
++  try {
++    const opts = await f.json<{workspaces:{jid:string}[]}>(await f.call('/api/bot-groups/options'));
++    const jid = opts.workspaces[0].jid;
++    const base = `/api/groups/${encodeURIComponent(jid)}/sessions`;
++    const { session } = await f.json<{session:{id:string}}>(await f.call(base,'POST',{name:'Computer GET fixture'}));
++    const url = `${base}/${session.id}/computer`;
++    expect((await fetch(f.origin + url)).status).toBe(401);
++    expect((await f.call(url)).status).toBe(404); // provisioning is not ready
++    const runtime = await f.call(`${base}/${session.id}/runtime`);
++    expect(runtime.status).toBe(200);
++    const db = new DatabaseSync(path.join(f.root,'data/db/messages.db'), {readOnly:true});
++    const counts = () => Object.fromEntries(['device_mcp_capability_grants','product_mcp_session_consents','device_commands'].map(table => [table,(db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as {n:number}).n]));
++    try {
++      const before = counts();
++      const first = await f.call(url);
++      expect(first.status).toBe(200);
++      expect(first.headers.get('cache-control')).toContain('no-store');
++      expect(await first.json()).toEqual({version:1,computer:null,authorization:null});
++      const password = `Fixture9!${randomUUID()}Aa`;
++      expect((await f.call('/api/admin/users','POST',{username:'computer_other',password,role:'member',must_change_password:false})).status).toBe(201);
++      const login = await fetch(f.origin+'/api/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'computer_other',password})});
++      expect(login.status).toBe(200);
++      const cookie = login.headers.get('set-cookie')!.split(';')[0];
++      expect((await fetch(f.origin+url,{headers:{cookie}})).status).toBe(404);
++      const other = await f.json<{jid:string}>(await f.call('/api/groups','POST',{name:'Other workspace',execution_mode:'host'}));
++      expect((await f.call(`/api/groups/${encodeURIComponent(other.jid)}/sessions/${session.id}/computer`)).status).toBe(404);
++      expect((await f.call(url)).status).toBe(200);
++      expect(counts()).toEqual(before);
++      expect(f.requests).toHaveLength(0);
++    } finally { db.close(); }
++  } finally { await f.dispose(); }
++}, 120000);

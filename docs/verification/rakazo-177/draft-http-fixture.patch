@@ -1,0 +1,92 @@
+--- a/web/tests/e2e/rakazo-independent-draft-http.spec.ts
++++ b/web/tests/e2e/rakazo-independent-draft-http.spec.ts
+@@ -182,7 +182,22 @@
+         (message) => message.content === '失去确认的群草稿',
+       ),
+     ).toHaveLength(1);
+-    expect(f.requests).toHaveLength(0);
++    const committed = (await f.snapshot(group.groupId)).messages.filter(
++      (message) => message.content === '失去确认的群草稿',
++    );
++    expect(committed).toHaveLength(1);
++    await expect.poll(async () => (await f.snapshot(group.groupId)).handoffs?.filter(
++      (handoff) => handoff.source_message_id === committed[0].id,
++    ).length ?? 0, { timeout: 15000 }).toBe(1);
++    await expect.poll(() => f.requests.length, { timeout: 15000 }).toBe(1);
++    await expect.poll(async () => (await f.snapshot(group.groupId)).handoffs?.find(
++      (handoff) => handoff.source_message_id === committed[0].id,
++    )?.input_id, { timeout: 15000 }).toBeTruthy();
++    await page.waitForTimeout(1000);
++    expect(f.requests).toHaveLength(1);
++    expect((await f.snapshot(group.groupId)).handoffs?.filter(
++      (handoff) => handoff.source_message_id === committed[0].id,
++    )).toHaveLength(1);
+   } finally {
+     await context.close();
+     await f.dispose();
+@@ -252,4 +267,65 @@
+     await context.close();
+     await f.dispose();
+   }
++});
++
++test('group confirmed send clears matching editor when draft storage fails', async ({ browser }) => {
++  test.setTimeout(120000);
++  const f = await botHandoffHttpFixture();
++  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
++  try {
++    await f.json(await f.call('/api/config/system', 'PUT', { providerSetupSkipped: true }));
++    const group = await f.createGroup();
++    expect((await context.request.post(f.origin + '/api/auth/login', { data: f.credentials })).status()).toBe(200);
++    const page = await context.newPage();
++    await page.addInitScript(() => {
++      const set = Storage.prototype.setItem, remove = Storage.prototype.removeItem;
++      Storage.prototype.setItem = function(key, value) {
++        if (this === window.localStorage && key.startsWith('opendot:composer-draft:') && (window as any).__draftFault) throw new Error('synthetic storage failure');
++        return set.call(this, key, value);
++      };
++      Storage.prototype.removeItem = function(key) {
++        if (this === window.localStorage && key.startsWith('opendot:composer-draft:') && (window as any).__draftFault) throw new Error('synthetic storage failure');
++        return remove.call(this, key);
++      };
++    });
++    await page.goto(f.origin + '/bot-groups/' + group.groupId);
++    const input = page.getByLabel('群聊消息', { exact: true });
++    await input.fill('synthetic storage failure send');
++    await page.evaluate(() => { (window as any).__draftFault = true; });
++    await page.getByRole('button', { name: '发送群聊消息', exact: true }).click();
++    await expect(input).toHaveValue('');
++    await expect(page.getByText(/草稿无法可靠保存/)).toBeVisible();
++    await expect.poll(async () => (await f.snapshot(group.groupId)).messages.filter(m => m.content === 'synthetic storage failure send').length).toBe(1);
++    await expect.poll(() => f.requests.length).toBe(1);
++    await page.waitForTimeout(1000);
++    expect((await f.snapshot(group.groupId)).messages.filter(m => m.content === 'synthetic storage failure send')).toHaveLength(1);
++    expect(f.requests).toHaveLength(1);
++  } finally { await context.close(); await f.dispose(); }
+ });
++
++test('group draft does not cross into a never-authorized account in one browser', async ({ browser }) => {
++  test.setTimeout(120000);
++  const f = await botHandoffHttpFixture();
++  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
++  try {
++    await f.json(await f.call('/api/config/system', 'PUT', { providerSetupSkipped: true }));
++    const group = await f.createGroup();
++    const password = 'Fixture-only-account-password!';
++    expect((await f.call('/api/admin/users', 'POST', { username: 'draft_member', password, role: 'member', must_change_password: false })).status).toBe(201);
++    expect((await context.request.post(f.origin + '/api/auth/login', { data: f.credentials })).status()).toBe(200);
++    const page = await context.newPage();
++    await page.goto(f.origin + '/bot-groups/' + group.groupId);
++    const input = page.getByLabel('群聊消息', { exact: true });
++    await input.fill('owner-only synthetic draft');
++    expect((await context.request.post(f.origin + '/api/auth/login', { data: { username: 'draft_member', password } })).status()).toBe(200);
++    await page.reload();
++    await expect(page.getByText('owner-only synthetic draft')).toHaveCount(0);
++    await expect(page.getByLabel('群聊消息', { exact: true })).toHaveCount(0);
++    expect((await context.request.get(f.origin + '/api/bot-groups/' + group.groupId)).status()).toBe(404);
++    expect((await context.request.post(f.origin + '/api/auth/login', { data: f.credentials })).status()).toBe(200);
++    await page.reload();
++    await expect(page.getByLabel('群聊消息', { exact: true })).toHaveValue('owner-only synthetic draft');
++    expect(f.requests).toHaveLength(0);
++  } finally { await context.close(); await f.dispose(); }
++});
