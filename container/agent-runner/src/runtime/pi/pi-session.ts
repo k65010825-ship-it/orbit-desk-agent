@@ -94,13 +94,25 @@ export function mapPiEvent(
       };
     case 'compaction_start':
       return { type: 'compaction_start', sessionId, reason: event.reason };
-    case 'compaction_end':
+    case 'compaction_end': {
+      const details =
+        event.result?.details && typeof event.result.details === 'object'
+          ? (event.result.details as { receipt?: Record<string, unknown> })
+          : undefined;
       return {
         type: 'compaction_end',
         sessionId,
         reason: event.reason,
         error: event.errorMessage,
+        ...(typeof event.result?.tokensBefore === 'number'
+          ? { tokensBefore: event.result.tokensBefore }
+          : {}),
+        ...(typeof event.result?.estimatedTokensAfter === 'number'
+          ? { estimatedTokensAfter: event.result.estimatedTokensAfter }
+          : {}),
+        ...(details?.receipt ? { receipt: details.receipt } : {}),
       };
+    }
     case 'queue_update':
       return {
         type: 'status',

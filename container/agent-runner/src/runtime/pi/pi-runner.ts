@@ -25,6 +25,9 @@ type PiQueryRunResult = {
   interruptedDuringQuery: boolean;
   cancelledIpcReceipts?: IpcDeliveryReceipt[];
   pipedMessagesDuringQuery: IpcInputMessage[];
+  currentTurnMessages?: IpcInputMessage[];
+  laterTurnMessages?: IpcInputMessage[];
+  failedResult?: RuntimeResult;
   durableInputTurnCompleted?: boolean;
 };
 
@@ -44,6 +47,7 @@ type PiQueryRunOptions = {
   onSessionId: (sessionId: string) => void;
   onTurnActivated: (messages: IpcInputMessage[]) => void;
   onTurnCompleted: () => void;
+  shouldSuppressErrorPublish?: (result: RuntimeResult) => boolean;
   sourceKindOverride?: ContainerOutput['sourceKind'];
 };
 
@@ -180,6 +184,18 @@ export function toStreamEvent(
         displayLevel: 'detail',
         statusText: event.error ? 'compaction_error' : 'compaction_end',
         detail: event.error || event.reason,
+        ...(event.receipt
+          ? { rawEvent: event.receipt }
+          : typeof event.tokensBefore === 'number'
+            ? {
+                rawEvent: {
+                  tokensBefore: event.tokensBefore,
+                  ...(typeof event.estimatedTokensAfter === 'number'
+                    ? { estimatedTokensAfter: event.estimatedTokensAfter }
+                    : {}),
+                },
+              }
+            : {}),
         sessionId: event.sessionId,
       };
     case 'subagent':
@@ -251,6 +267,9 @@ export async function runPiQueryAttempt(
   let interruptedDuringQuery = false;
   let cancelledIpcReceipts: IpcDeliveryReceipt[] = [];
   let completionPublished = false;
+  let suppressedFailure: RuntimeResult | undefined;
+  let currentTurnSnapshot: IpcInputMessage[] | undefined;
+  let laterTurnSnapshot: IpcInputMessage[] | undefined;
   let promptError: unknown;
 
   const unsubscribe = session.subscribe((event) =>
@@ -258,7 +277,14 @@ export async function runPiQueryAttempt(
   );
 
   const publishResult = (result: RuntimeResult): void => {
-    if (completionPublished) return;
+    if (completionPublished || suppressedFailure) return;
+    if (options.shouldSuppressErrorPublish?.(result)) {
+      suppressedFailure = result;
+      currentTurnSnapshot = options.tracker.currentTurnMessages;
+      laterTurnSnapshot = options.tracker.laterTurnMessages;
+      completionPublished = true;
+      return;
+    }
     completionPublished = true;
     const receipts = options.tracker.completeNextTurn();
     const inputTurnCompleted = result.finalizationReason === 'completed';
@@ -325,6 +351,10 @@ export async function runPiQueryAttempt(
         const result = resultState.result;
         resultState.result = undefined;
         publishResult(result);
+        if (suppressedFailure) {
+          await session.abort().catch(() => undefined);
+          break;
+        }
       }
       if (resultState.fatalError) {
         throw new Error(resultState.fatalError);
@@ -361,6 +391,14 @@ export async function runPiQueryAttempt(
     interruptedDuringQuery,
     ...(cancelledIpcReceipts.length > 0 ? { cancelledIpcReceipts } : {}),
     pipedMessagesDuringQuery: options.tracker.unacknowledgedMessages,
-    durableInputTurnCompleted: completionPublished && !interruptedDuringQuery,
+    ...(suppressedFailure
+      ? {
+          failedResult: suppressedFailure,
+          currentTurnMessages: currentTurnSnapshot,
+          laterTurnMessages: laterTurnSnapshot,
+        }
+      : {}),
+    durableInputTurnCompleted:
+      completionPublished && !suppressedFailure && !interruptedDuringQuery,
   };
 }

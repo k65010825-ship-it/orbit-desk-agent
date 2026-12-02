@@ -4,6 +4,7 @@ import path from 'path';
 import type { ClaudeContextAudit } from './stream-event.types.js';
 import type { RegisteredGroup } from './types.js';
 import {
+  buildEffectiveSkillLayers,
   reconcileSessionSkills,
   resolveEffectiveSkills,
   type EffectiveSkillManifest,
@@ -283,18 +284,15 @@ export function buildClaudeContextPlan(
     ? path.join(args.groupSessionsDir, 'skills')
     : undefined;
   const effectiveSkills = resolveEffectiveSkills({
-    layers: [
-      { source: 'builtin', root: builtinSkillsDir },
-      ...(externalSkillsDir
-        ? [{ source: 'host' as const, root: externalSkillsDir }]
-        : []),
-      { source: 'project', root: projectSkillsDir },
-      ...(userSkillsDir
-        ? [{ source: 'managed' as const, root: userSkillsDir }]
-        : []),
-      { source: 'workspace', root: workspaceSkillsDir },
-      ...(args.pluginSkillLayers ?? []),
-    ],
+    layers: buildEffectiveSkillLayers({
+      builtinRoot: builtinSkillsDir,
+      hostRoot: externalSkillsDir,
+      includeHost: Boolean(externalSkillsDir),
+      projectRoot: projectSkillsDir,
+      managedRoot: userSkillsDir,
+      workspaceRoot: workspaceSkillsDir,
+      pluginLayers: args.pluginSkillLayers,
+    }),
     managedPolicy: args.managedSkillPolicy,
     hostPolicy: hostSkillPolicy,
   });

@@ -84,6 +84,9 @@ export type RuntimeEvent =
       sessionId: string;
       reason?: string;
       error?: string;
+      tokensBefore?: number;
+      estimatedTokensAfter?: number;
+      receipt?: Record<string, unknown>;
     }
   | {
       type: 'subagent';
@@ -144,11 +147,15 @@ export type RuntimeSessionOptions = {
     apiKey?: string;
   };
   /**
-   * Product auto-compact toggle (default true). Maps to the runtime-native
-   * compaction switch; the historical Claude SDK percentage/window knobs are
-   * advisory only and do not control Pi's threshold.
+   * Product auto-compact toggle (default true) plus advisory model-relative
+   * compaction thresholds resolved into Pi settingsManager overrides.
    */
   autoCompactEnabled?: boolean;
+  autoCompactPercentage?: number;
+  autoCompactWindow?: number;
+  /** Unified tool execution middleware depth and destructive policy flags. */
+  subagentDepth?: number;
+  allowDestructiveTools?: boolean;
 };
 
 export interface RuntimeSession {

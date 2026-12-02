@@ -10,8 +10,12 @@ import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completio
 import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
 import {
   getDefaultProviderId,
+  getSystemSettings,
   resolveProviderById,
 } from '../runtime-config.js';
+import { providerPool } from '../provider-pool.js';
+import { classifyModelFailure } from '../model-failure-classifier.js';
+import { resolveModelContextWindow } from '../context-engineering/compaction-policy.js';
 import {
   getAgentProfileForWorkspace,
   peekAgentProfileForWorkspace,
@@ -24,6 +28,7 @@ import { canExecuteOnHost } from '../host-execution-policy.js';
 import { opencodeSessionHeaders } from './opencode-headers.js';
 import {
   meteredModelApi,
+  type ModelApiResilienceOptions,
   type ModelRequestCharge,
   type ModelRequestObserver,
 } from './metered-model-api.js';
@@ -155,12 +160,17 @@ export function productModelConfiguration(
       }),
     )
     .digest('hex');
+  const contextWindow = resolveModelContextWindow(modelId, {
+    customWindow: customEnv.MINICLAW_MODEL_CONTEXT_WINDOW,
+    defaultWindow: 128_000,
+  });
   return {
     id,
     api,
     baseUrl,
     modelId,
     maxOutputTokens,
+    contextWindow,
     visionInput,
     fingerprint,
     workspace,
@@ -271,6 +281,7 @@ export function createProductModels(
 ): {
   models: MutableModels;
   model: { provider: string; modelId: string };
+  contextWindow: number;
   instructions: string;
   visionInput: boolean;
 } {
@@ -296,7 +307,9 @@ export function createProductModels(
       | 'image'
     )[],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128_000,
+    contextWindow:
+      selected.contextWindow ??
+      resolveModelContextWindow(selected.modelId, { defaultWindow: 128_000 }),
     maxTokens: selected.maxOutputTokens,
   };
   const auth = {
@@ -319,6 +332,67 @@ export function createProductModels(
       },
     },
   };
+  const resilience: ModelApiResilienceOptions = {
+    onOutcome: (outcome) => {
+      if (outcome.kind === 'done') {
+        providerPool.reportSuccess(selected.id);
+        return;
+      }
+      if (outcome.kind === 'error') {
+        const classified = classifyModelFailure({
+          message: outcome.errorMessage,
+          status: outcome.httpStatus,
+          retryAfterHeader: outcome.retryAfterHeader,
+          networkCode: outcome.networkCode,
+        });
+        providerPool.reportFailure(selected.id, {
+          category: classified.category,
+          scope: classified.scope,
+          retryAfterMs: classified.retryAfterMs,
+          circuitBreakerImpact: classified.circuitBreakerImpact,
+        });
+      }
+    },
+    resolveFallbackModel: (failedModel, outcome) => {
+      const classified = classifyModelFailure({
+        message: outcome.errorMessage,
+        status: outcome.httpStatus,
+        retryAfterHeader: outcome.retryAfterHeader,
+        networkCode: outcome.networkCode,
+      });
+      if (
+        classified.scope !== 'model' ||
+        classified.recommendedAction !== 'fallback_model'
+      ) {
+        return null;
+      }
+      const fallbackId = getSystemSettings().fallbackModel?.trim();
+      if (!fallbackId || fallbackId === failedModel.id) return null;
+      return {
+        ...failedModel,
+        id: fallbackId,
+        name: fallbackId,
+      };
+    },
+    normalizeErrorMessage: (outcome) => {
+      if (outcome.kind !== 'error' || !outcome.errorMessage) return null;
+      const classified = classifyModelFailure({
+        message: outcome.errorMessage,
+        status: outcome.httpStatus,
+        retryAfterHeader: outcome.retryAfterHeader,
+        networkCode: outcome.networkCode,
+      });
+      if (classified.category !== 'context_overflow') return null;
+      if (
+        /context[_ ]length[_ ]exceeded|prompt (?:is )?too long/i.test(
+          outcome.errorMessage,
+        )
+      ) {
+        return null;
+      }
+      return `${outcome.errorMessage} [context_length_exceeded]`;
+    },
+  };
   const models = createModels();
   if (selected.api === 'openai-completions')
     models.setProvider(
@@ -334,6 +408,7 @@ export function createProductModels(
           (context, request) => beforeModelRequest?.(context, request),
           observeModelRequest,
           selected.visionInput ? deviceImages : undefined,
+          resilience,
         ),
       }),
     );
@@ -351,6 +426,7 @@ export function createProductModels(
           (context, request) => beforeModelRequest?.(context, request),
           observeModelRequest,
           selected.visionInput ? deviceImages : undefined,
+          resilience,
         ),
       }),
     );
@@ -367,6 +443,7 @@ export function createProductModels(
   return {
     models,
     model: { provider: id, modelId: selected.modelId },
+    contextWindow: selected.contextWindow,
     visionInput: selected.visionInput,
     instructions: `${instructions}\n\nSession instructions:\n${getAgent(runtime.session_id)?.prompt ?? ''}`,
   };
@@ -386,6 +463,7 @@ export function registerComputerTaskModelProvider(
       baseUrl: string;
       modelId: string;
       maxOutputTokens: number;
+      contextWindow?: number;
       visionInput: boolean;
       fingerprint: string;
     };
@@ -411,7 +489,9 @@ export function registerComputerTaskModelProvider(
     reasoning: false,
     input: ['text', 'image'] as ('text' | 'image')[],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128_000,
+    contextWindow:
+      selected.contextWindow ??
+      resolveModelContextWindow(selected.modelId, { defaultWindow: 128_000 }),
     maxTokens: selected.maxOutputTokens,
   };
   const verifyLive = () => {

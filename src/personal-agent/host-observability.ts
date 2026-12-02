@@ -540,6 +540,13 @@ export class HostObservability {
     const known = new Set([
       'read_workspace_file',
       'read_personal_memory',
+      'workspace_memory_search',
+      'workspace_memory_get',
+      'workspace_memory_remember',
+      'workspace_memory_update',
+      'workspace_memory_forget',
+      'read_effective_skill',
+      'read_tool_output',
       'list_personal_devices',
       'read_device_file',
       'ask_group_dot',

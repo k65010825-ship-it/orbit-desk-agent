@@ -33,7 +33,15 @@ import {
 import { loadMiniclawOwnerProfileTurnContext } from './owner-profile-context.js';
 import { loadWorkspaceMemoryTurnContext } from './workspace-memory-context.js';
 import { buildMiniclawPromptPlan } from './prompt-plan.js';
-import { resolveClaudeProviderRuntime } from './provider-runtime.js';
+import {
+  classifyPiProviderError,
+  classifyProviderLimitNotice,
+  ProviderFallbackModelState,
+} from './provider-fallback.js';
+import {
+  resolveClaudeProviderRuntime,
+  resolveClaudeQueryModelRuntime,
+} from './provider-runtime.js';
 import { resolveAgentRuntimeKind } from './runtime-config.js';
 import { adaptClaudeMcpToolsToPi } from './runtime/pi/pi-tools.js';
 import { PiRuntimeAdapter } from './runtime/pi/pi-runtime.js';
@@ -331,12 +339,25 @@ function loadRuntimeMcpServers(): Record<string, unknown> {
   return {};
 }
 
+function requeueIpcMessages(messages: IpcInputMessage[]): void {
+  if (!messages.length) return;
+  fs.mkdirSync(INPUT_DIR, { recursive: true });
+  for (const message of messages) {
+    const name = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`;
+    fs.writeFileSync(
+      path.join(INPUT_DIR, name),
+      JSON.stringify({ type: 'message', ...message }),
+    );
+  }
+}
+
 async function runTurn(
   input: ContainerInput,
   ctx: McpContext,
   prompt: string,
   images: ContainerInput['images'],
   initialMessages: IpcInputMessage[],
+  fallbackModels: ProviderFallbackModelState,
 ): Promise<{
   closed: boolean;
   interrupted: boolean;
@@ -411,105 +432,260 @@ async function runTurn(
       : '';
   const provider = resolveClaudeProviderRuntime(process.env);
   const runtime = new PiRuntimeAdapter();
-  activeInputTurnId =
-    latestIpcDeliveryId(initialMessages) || input.turnId || generateTurnId();
-  ctx.currentInputTurnId = activeInputTurnId;
-  let firstWakeAcknowledgementStarted = false;
-  const result = await runPiQueryAttempt({
-    runtime,
-    sessionOptions: {
-      cwd: WORKSPACE_GROUP,
-      sessionDir: path.join(
-        process.env.CLAUDE_CONFIG_DIR || path.join(WORKSPACE_GROUP, '.pi'),
-        'sessions',
-      ),
-      sessionId: input.sessionId,
-      model: provider.model || undefined,
-      systemPrompt: `${buildSystemPrompt(input, ctx)}${
-        managedCapabilityPrompt ? `\n\n${managedCapabilityPrompt}` : ''
-      }`,
-      allowedTools: [
-        ...DEFAULT_ALLOWED_TOOLS,
-        ...externalTools.map((tool) => tool.name),
-      ],
-      customTools: [...customTools, ...externalTools],
-      provider: {
-        endpointKind: provider.endpointKind,
-        api: provider.modelApi,
-        baseUrl: process.env.ANTHROPIC_BASE_URL,
-        apiKey:
-          process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN,
-      },
-      skillPaths: [
-        path.join(process.env.CLAUDE_CONFIG_DIR || '', 'skills'),
-        path.join(WORKSPACE_GROUP, '.claude', 'skills'),
-      ].filter((entry) => entry && fs.existsSync(entry)),
-      // The historical Claude SDK auto-compact knobs are advisory under Pi:
-      // the product always keeps compaction enabled and Pi decides its own
-      // reserve-based threshold. An explicit runtime-level disable remains
-      // expressible through the runtime contract.
-      autoCompactEnabled: true,
-    },
-    prompt: turnPrompt,
-    images,
-    containerInput: input,
-    tracker,
-    emit: (output) => {
+  let attemptPrompt = prompt;
+  let attemptImages = images;
+  let attemptMessages = initialMessages;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const queryModel = resolveClaudeQueryModelRuntime(
+      provider,
+      fallbackModels.activeModelOverride,
+    );
+    const attemptTurnPrompt =
+      attempt === 0
+        ? turnPrompt
+        : [
+            owner.block,
+            memory.block,
+            privateRecall,
+            formatChannelTurnContextForPrompt(input.channelContext),
+            attemptPrompt,
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+    const tracker = new IpcTurnDeliveryTracker(attemptMessages);
+    activeInputTurnId =
+      latestIpcDeliveryId(attemptMessages) || input.turnId || generateTurnId();
+    ctx.currentInputTurnId = activeInputTurnId;
+    let firstWakeAcknowledgementStarted = false;
+
+    const classifyFailureText = (candidate?: string | null) =>
+      candidate ? classifyPiProviderError(candidate) : null;
+
+    let result: Awaited<ReturnType<typeof runPiQueryAttempt>>;
+    const rawAutoCompactPct = parseInt(
+      process.env.AUTO_COMPACT_PERCENTAGE || '',
+      10,
+    );
+    const rawAutoCompactWin = parseInt(
+      process.env.AUTO_COMPACT_WINDOW || '',
+      10,
+    );
+    const rawSubagentDepth = parseInt(
+      process.env.ORBITDESK_SUBAGENT_DEPTH || '0',
+      10,
+    );
+    const allowDestructiveTools =
+      process.env.ORBITDESK_ALLOW_DESTRUCTIVE_TOOLS?.trim().toLowerCase() ===
+      'true';
+    try {
+      result = await runPiQueryAttempt({
+        runtime,
+        sessionOptions: {
+          cwd: WORKSPACE_GROUP,
+          sessionDir: path.join(
+            process.env.CLAUDE_CONFIG_DIR || path.join(WORKSPACE_GROUP, '.pi'),
+            'sessions',
+          ),
+          sessionId: input.sessionId,
+          model: queryModel.model || undefined,
+          systemPrompt: `${buildSystemPrompt(input, ctx)}${
+            managedCapabilityPrompt ? `\n\n${managedCapabilityPrompt}` : ''
+          }`,
+          allowedTools: [
+            ...DEFAULT_ALLOWED_TOOLS,
+            ...externalTools.map((tool) => tool.name),
+          ],
+          customTools: [...customTools, ...externalTools],
+          provider: {
+            endpointKind: provider.endpointKind,
+            api: provider.modelApi,
+            baseUrl: process.env.ANTHROPIC_BASE_URL,
+            apiKey:
+              process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN,
+          },
+          skillPaths: [
+            path.join(process.env.CLAUDE_CONFIG_DIR || '', 'skills'),
+            path.join(WORKSPACE_GROUP, '.claude', 'skills'),
+          ].filter((entry) => entry && fs.existsSync(entry)),
+          // Enforce workspace/profile compaction policy (L1-L3) alongside Pi native settings.
+          autoCompactEnabled: true,
+          ...(Number.isInteger(rawAutoCompactPct) &&
+          rawAutoCompactPct >= 50 &&
+          rawAutoCompactPct <= 90
+            ? { autoCompactPercentage: rawAutoCompactPct }
+            : {}),
+          ...(Number.isFinite(rawAutoCompactWin) && rawAutoCompactWin > 0
+            ? { autoCompactWindow: rawAutoCompactWin }
+            : {}),
+          ...(Number.isInteger(rawSubagentDepth) && rawSubagentDepth >= 0
+            ? { subagentDepth: rawSubagentDepth }
+            : {}),
+          allowDestructiveTools,
+        },
+        prompt: attemptTurnPrompt,
+        images: attemptImages,
+        containerInput: input,
+        tracker,
+        emit: (output) => {
+          if (
+            !firstWakeAcknowledgementStarted &&
+            owner.result?.firstWake === true &&
+            output.streamEvent?.eventType === 'text_delta'
+          ) {
+            const leaseToken = owner.result.projection.onboarding.leaseToken;
+            firstWakeAcknowledgementStarted = true;
+            if (
+              typeof leaseToken === 'number' &&
+              Number.isInteger(leaseToken) &&
+              leaseToken > 0
+            ) {
+              void acknowledgeMiniclawOwnerProfileFirstWake(
+                ctx,
+                leaseToken,
+                activeInputTurnId || input.turnId || generateTurnId(),
+              ).catch(() => undefined);
+            }
+          }
+          if (input.interactionMode === 'proactive' && output.result) {
+            writeOutput({
+              ...output,
+              result: null,
+              proactiveFinalCandidate: output.result,
+            });
+          } else {
+            writeOutput(output);
+          }
+        },
+        log,
+        drainInput,
+        shouldClose: () =>
+          consumeSentinel(CLOSE_SENTINEL) || consumeSentinel(DRAIN_SENTINEL),
+        shouldInterrupt: () => consumeSentinel(INTERRUPT_SENTINEL),
+        acceptIpcMessagesDuringQuery: true,
+        onSessionId: (sessionId) => {
+          input.sessionId = sessionId;
+          latestSessionId = sessionId;
+          ctx.currentSessionId = sessionId;
+        },
+        onTurnActivated: (messages) => {
+          const message = latestIpcInputMessage(messages);
+          activeInputTurnId =
+            latestIpcDeliveryId(messages) || input.turnId || generateTurnId();
+          applyTurnContext(input, ctx, message);
+        },
+        onTurnCompleted: () => {
+          input.turnId = generateTurnId();
+        },
+        shouldSuppressErrorPublish: (res) => {
+          const failureText =
+            res.error ?? (classifyProviderLimitNotice(res.text) ? res.text : null);
+          const decision = classifyFailureText(failureText);
+          if (!decision) return false;
+          return (
+            (decision.shouldFallbackModel &&
+              fallbackModels.canActivateFallback) ||
+            decision.shouldReportProviderFailure
+          );
+        },
+      });
+    } catch (error) {
+      const errorText = error instanceof Error ? error.message : String(error);
+      const decision = classifyPiProviderError(errorText);
       if (
-        !firstWakeAcknowledgementStarted &&
-        owner.result?.firstWake === true &&
-        output.streamEvent?.eventType === 'text_delta'
+        attempt === 0 &&
+        decision.shouldFallbackModel &&
+        fallbackModels.activateForScope('model')
       ) {
-        const leaseToken = owner.result.projection.onboarding.leaseToken;
-        firstWakeAcknowledgementStarted = true;
-        if (
-          typeof leaseToken === 'number' &&
-          Number.isInteger(leaseToken) &&
-          leaseToken > 0
-        ) {
-          void acknowledgeMiniclawOwnerProfileFirstWake(
-            ctx,
-            leaseToken,
-            activeInputTurnId || input.turnId || generateTurnId(),
-          ).catch(() => undefined);
-        }
-      }
-      if (input.interactionMode === 'proactive' && output.result) {
+        logWarn(
+          `Pi model-scoped error triggered fallback to ${fallbackModels.activeModelOverride}: ${errorText}`,
+        );
         writeOutput({
-          ...output,
+          status: 'stream',
           result: null,
-          proactiveFinalCandidate: output.result,
+          providerFailureRetrying: true,
         });
-      } else {
-        writeOutput(output);
+        continue;
       }
-    },
-    log,
-    drainInput,
-    shouldClose: () =>
-      consumeSentinel(CLOSE_SENTINEL) || consumeSentinel(DRAIN_SENTINEL),
-    shouldInterrupt: () => consumeSentinel(INTERRUPT_SENTINEL),
-    acceptIpcMessagesDuringQuery: true,
-    onSessionId: (sessionId) => {
-      input.sessionId = sessionId;
-      latestSessionId = sessionId;
-      ctx.currentSessionId = sessionId;
-    },
-    onTurnActivated: (messages) => {
-      const message = latestIpcInputMessage(messages);
-      activeInputTurnId =
-        latestIpcDeliveryId(messages) || input.turnId || generateTurnId();
-      applyTurnContext(input, ctx, message);
-    },
-    onTurnCompleted: () => {
-      input.turnId = generateTurnId();
-    },
-  });
-  return {
-    closed: result.closedDuringQuery,
-    interrupted: result.interruptedDuringQuery,
-    pending: result.pipedMessagesDuringQuery,
-  };
+      if (decision.shouldReportProviderFailure) {
+        writeOutput({
+          status: 'error',
+          result: null,
+          error: errorText,
+          providerFailure: true,
+          providerFailureDetail: errorText.slice(0, 220),
+          inputTurnCompleted: false,
+          newSessionId: latestSessionId,
+        });
+        return {
+          closed: true,
+          interrupted: false,
+          pending: tracker.unacknowledgedMessages,
+        };
+      }
+      throw error;
+    }
+
+    if (result.failedResult) {
+      const failureText =
+        result.failedResult.error ?? result.failedResult.text ?? 'Provider error';
+      const decision = classifyPiProviderError(failureText);
+      if (
+        attempt === 0 &&
+        decision.shouldFallbackModel &&
+        fallbackModels.activateForScope('model')
+      ) {
+        logWarn(
+          `Pi model limit/error triggered fallback to ${fallbackModels.activeModelOverride}: ${failureText}`,
+        );
+        writeOutput({
+          status: 'stream',
+          result: null,
+          providerFailureRetrying: true,
+        });
+        if (result.currentTurnMessages?.length) {
+          attemptMessages = result.currentTurnMessages;
+          attemptPrompt = attemptMessages.map((m) => m.text).join('\n');
+          attemptImages = attemptMessages.flatMap((m) => m.images || []);
+        }
+        if (result.laterTurnMessages?.length) {
+          requeueIpcMessages(result.laterTurnMessages);
+        }
+        continue;
+      }
+      if (decision.shouldReportProviderFailure) {
+        writeOutput({
+          status: 'error',
+          result: null,
+          error: failureText,
+          providerFailure: true,
+          providerFailureDetail: failureText.slice(0, 220),
+          inputTurnCompleted: false,
+          newSessionId: latestSessionId,
+        });
+        return {
+          closed: true,
+          interrupted: false,
+          pending: result.pipedMessagesDuringQuery,
+        };
+      }
+      writeOutput({
+        status: 'error',
+        result: null,
+        error: failureText,
+        inputTurnCompleted: false,
+        newSessionId: latestSessionId,
+      });
+    }
+
+    return {
+      closed: result.closedDuringQuery,
+      interrupted: result.interruptedDuringQuery,
+      pending: result.pipedMessagesDuringQuery,
+    };
+  }
+
+  return { closed: true, interrupted: false, pending: initialMessages };
 }
 
 async function main(): Promise<void> {
@@ -532,6 +708,10 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
+  const fallbackModels = new ProviderFallbackModelState(
+    provider.model,
+    process.env.MINICLAW_FALLBACK_MODEL,
+  );
   const ctx: McpContext = {
     chatJid: input.currentSourceJid || input.chatJid,
     channelContext: input.channelContext,
@@ -575,18 +755,19 @@ async function main(): Promise<void> {
   }
   try {
     while (true) {
-      const result = await runTurn(input, ctx, prompt, images, initialMessages);
+      const result = await runTurn(
+        input,
+        ctx,
+        prompt,
+        images,
+        initialMessages,
+        fallbackModels,
+      );
       if (result.pending.length) {
         log(
           `Re-queueing ${result.pending.length} unacknowledged IPC message(s)`,
         );
-        for (const message of result.pending) {
-          const name = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`;
-          fs.writeFileSync(
-            path.join(INPUT_DIR, name),
-            JSON.stringify({ type: 'message', ...message }),
-          );
-        }
+        requeueIpcMessages(result.pending);
       }
       if (result.closed) {
         writeOutput({

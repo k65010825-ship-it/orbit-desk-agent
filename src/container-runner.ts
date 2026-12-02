@@ -52,6 +52,7 @@ import {
 } from './runtime-config.js';
 import { providerPool } from './provider-pool.js';
 import { resolveProviderFailureDisposition } from './provider-failure.js';
+import { classifyModelFailure } from './model-failure-classifier.js';
 import {
   issueWorkspaceMemoryWriteCapability,
   revokeWorkspaceMemoryWriteCapability,
@@ -2173,7 +2174,13 @@ export async function runContainerAgent(
       ) {
         providerPool.reportSuccess(selectedProfileId);
       } else if (result.status === 'error' && isApiError(result.error || '')) {
-        providerPool.reportFailure(selectedProfileId);
+        const classified = classifyModelFailure({ message: result.error });
+        providerPool.reportFailure(selectedProfileId, {
+          category: classified.category,
+          scope: classified.scope,
+          retryAfterMs: classified.retryAfterMs,
+          circuitBreakerImpact: classified.circuitBreakerImpact,
+        });
       }
     }
     if (providerFailureMaintenance) {
@@ -3089,7 +3096,13 @@ export async function runHostAgent(
         hostResult.status === 'error' &&
         isApiError(hostResult.error || '')
       ) {
-        providerPool.reportFailure(hostSelectedProfileId);
+        const classified = classifyModelFailure({ message: hostResult.error });
+        providerPool.reportFailure(hostSelectedProfileId, {
+          category: classified.category,
+          scope: classified.scope,
+          retryAfterMs: classified.retryAfterMs,
+          circuitBreakerImpact: classified.circuitBreakerImpact,
+        });
       }
     }
     if (hostProviderFailureMaintenance) {

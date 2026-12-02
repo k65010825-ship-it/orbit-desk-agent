@@ -84,6 +84,26 @@ export type ModelRequestObservation = {
 export type ModelRequestObserver = (
   context: TranscriptContext,
 ) => ModelRequestObservation | undefined;
+
+export interface ModelCallOutcome {
+  kind: 'done' | 'error' | 'aborted';
+  modelId: string;
+  httpStatus: number | null;
+  retryAfterHeader: string | null;
+  networkCode?: string;
+  errorMessage?: string;
+  fallbackUsed?: boolean;
+}
+
+export interface ModelApiResilienceOptions {
+  onOutcome?: (outcome: ModelCallOutcome) => void;
+  resolveFallbackModel?: (
+    failedModel: Parameters<ProviderStreams['stream']>[0],
+    outcome: ModelCallOutcome,
+  ) => Parameters<ProviderStreams['stream']>[0] | null;
+  normalizeErrorMessage?: (outcome: ModelCallOutcome) => string | null;
+}
+
 const admissionCode = (error: unknown, fallback: string) => {
   const code = (error as { code?: unknown })?.code;
   return typeof code === 'string' &&
@@ -99,6 +119,7 @@ export function meteredModelApi(
   charge: ModelRequestCharge,
   observe?: ModelRequestObserver,
   deviceImages?: EphemeralDeviceImages,
+  resilience?: ModelApiResilienceOptions,
 ): ProviderStreams {
   const dispatch = (
     method: 'stream' | 'streamSimple',
@@ -118,6 +139,14 @@ export function meteredModelApi(
         fn(observation);
       } catch {
         // Same rule applies to every later callback.
+      }
+    };
+    const emitOutcome = (outcome: ModelCallOutcome) => {
+      if (!resilience?.onOutcome) return;
+      try {
+        resilience.onOutcome(outcome);
+      } catch {
+        // Health telemetry never interrupts model delivery.
       }
     };
     let admission: ReturnType<ModelRequestCharge>;
@@ -142,6 +171,8 @@ export function meteredModelApi(
     let accountingFailed = false;
     let permit: ModelRequestAdmission | void;
     let failureCode: string | undefined;
+    let lastHttpStatus: number | null = null;
+    let lastRetryAfter: string | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let cancel: (() => void) | undefined;
     let requestStarted = false;
@@ -179,7 +210,14 @@ export function meteredModelApi(
         report((value) => value.providerRequestStarted?.(Date.now()));
       }
       try {
-        return await requestFetch(...args);
+        const response = await requestFetch(...args);
+        if (response && typeof response.status === 'number') {
+          lastHttpStatus = response.status;
+          if (!response.ok && typeof response.headers?.get === 'function') {
+            lastRetryAfter = response.headers.get('retry-after');
+          }
+        }
+        return response;
       } catch (error) {
         failureCode = networkCode(error);
         throw error;
@@ -191,7 +229,12 @@ export function meteredModelApi(
       options.timeoutMs > 0
         ? Math.min(options.timeoutMs, PRODUCT_MODEL_REQUEST_TIMEOUT_MS)
         : PRODUCT_MODEL_REQUEST_TIMEOUT_MS;
-    const fail = (reason: 'error' | 'aborted', message: string) => {
+    const fail = (
+      reason: 'error' | 'aborted',
+      message: string,
+      activeModelId = model.id,
+      fallbackUsed = false,
+    ) => {
       if (finished) return;
       try {
         settle({ kind: reason, usage: partial?.usage });
@@ -199,6 +242,25 @@ export function meteredModelApi(
         message = admissionCode(error, 'MODEL_ACCOUNTING_UNCERTAIN');
       }
       finishObservation({ kind: reason, usage: partial?.usage });
+      const callOutcome: ModelCallOutcome = {
+        kind: reason,
+        modelId: activeModelId,
+        httpStatus: lastHttpStatus,
+        retryAfterHeader: lastRetryAfter,
+        networkCode: failureCode,
+        errorMessage: message,
+        ...(fallbackUsed ? { fallbackUsed: true } : {}),
+      };
+      emitOutcome(callOutcome);
+      let finalErrorMessage = message;
+      if (reason === 'error' && resilience?.normalizeErrorMessage) {
+        try {
+          const normalized = resilience.normalizeErrorMessage(callOutcome);
+          if (normalized) finalErrorMessage = normalized;
+        } catch {
+          // Error normalization must never interrupt stream failure delivery.
+        }
+      }
       finished = true;
       clearTimeout(timer);
       if (cancel) options?.signal?.removeEventListener('abort', cancel);
@@ -210,7 +272,7 @@ export function meteredModelApi(
               content: [],
               api: model.api,
               provider: model.provider,
-              model: model.id,
+              model: activeModelId,
               usage: {
                 input: 0,
                 output: 0,
@@ -228,7 +290,7 @@ export function meteredModelApi(
               timestamp: Date.now(),
             }),
         stopReason: reason,
-        errorMessage: message,
+        errorMessage: finalErrorMessage,
       };
       output.push({ type: 'error', reason, error });
       output.end();
@@ -275,6 +337,9 @@ export function meteredModelApi(
         fail('aborted', 'MODEL_REQUEST_CANCELLED');
       };
       options?.signal?.addEventListener('abort', cancel, { once: true });
+      const combinedSignal = options?.signal
+        ? AbortSignal.any([options.signal, deadline.signal])
+        : deadline.signal;
       let source: AssistantMessageEventStream;
       try {
         source = api[method](model, requestContext, {
@@ -282,64 +347,158 @@ export function meteredModelApi(
           fetch,
           timeoutMs,
           maxRetries: 0,
-          signal: options?.signal
-            ? AbortSignal.any([options.signal, deadline.signal])
-            : deadline.signal,
+          signal: combinedSignal,
         });
         report((value) => value.dispatched?.(Date.now()));
       } catch (error) {
         clearTimeout(timer);
         settle({ kind: 'error' });
+        emitOutcome({
+          kind: 'error',
+          modelId: model.id,
+          httpStatus: lastHttpStatus,
+          retryAfterHeader: lastRetryAfter,
+          networkCode: failureCode,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
         throw error;
       }
+
+      const pumpEvents = async (
+        stream: AssistantMessageEventStream,
+        activeModelId: string,
+        allowFallback: boolean,
+        fallbackUsed: boolean,
+      ): Promise<void> => {
+        for await (const event of stream) {
+          if (finished) continue;
+          if ('partial' in event) partial = event.partial;
+          if (!firstVisibleOutput && event.type === 'text_delta') {
+            firstVisibleOutput = true;
+            report((value) => value.firstVisibleOutput?.(Date.now()));
+          }
+
+          if (
+            allowFallback &&
+            event.type === 'error' &&
+            event.reason !== 'aborted' &&
+            !firstVisibleOutput &&
+            !options?.signal?.aborted &&
+            !deadline.signal.aborted &&
+            resilience?.resolveFallbackModel
+          ) {
+            const primaryError = failureCode
+              ? `${event.error.errorMessage ?? 'Connection error'} [${failureCode}]`
+              : event.error.errorMessage;
+            const primaryOutcome: ModelCallOutcome = {
+              kind: 'error',
+              modelId: activeModelId,
+              httpStatus: lastHttpStatus,
+              retryAfterHeader: lastRetryAfter,
+              networkCode: failureCode,
+              errorMessage: primaryError,
+            };
+            let fallbackModel:
+              | Parameters<ProviderStreams['stream']>[0]
+              | null = null;
+            try {
+              fallbackModel = resilience.resolveFallbackModel(
+                model,
+                primaryOutcome,
+              );
+            } catch {
+              fallbackModel = null;
+            }
+            if (fallbackModel && fallbackModel.id !== model.id) {
+              emitOutcome(primaryOutcome);
+              authorize();
+              partial = undefined;
+              failureCode = undefined;
+              lastHttpStatus = null;
+              lastRetryAfter = null;
+              const fallbackStream = api[method](fallbackModel, requestContext, {
+                ...options,
+                fetch,
+                timeoutMs,
+                maxRetries: 0,
+                signal: combinedSignal,
+              });
+              await pumpEvents(fallbackStream, fallbackModel.id, false, true);
+              return;
+            }
+          }
+
+          let forwarded = event;
+          if (event.type === 'done') {
+            settle({ kind: 'done', usage: event.message.usage });
+            emitOutcome({
+              kind: 'done',
+              modelId: activeModelId,
+              httpStatus: lastHttpStatus,
+              retryAfterHeader: null,
+              ...(fallbackUsed ? { fallbackUsed: true } : {}),
+            });
+            finished = true;
+            const message = { ...event.message } as AssistantMessage & {
+              __opendot_trace_id?: string;
+            };
+            delete message.__opendot_trace_id;
+            try {
+              const trace = requestStarted
+                ? observation?.completedTraceId?.()
+                : undefined;
+              if (trace && /^[0-9a-f]{32}$/.test(trace))
+                message.__opendot_trace_id = trace;
+            } catch {
+              /* Observation cannot block the model. */
+            }
+            forwarded = { ...event, message };
+          } else if (event.type === 'error') {
+            const errorMsg = failureCode
+              ? `${event.error.errorMessage ?? 'Connection error'} [${failureCode}]`
+              : event.error.errorMessage;
+            const callOutcome: ModelCallOutcome = {
+              kind: event.reason === 'aborted' ? 'aborted' : 'error',
+              modelId: activeModelId,
+              httpStatus: lastHttpStatus,
+              retryAfterHeader: lastRetryAfter,
+              networkCode: failureCode,
+              errorMessage: errorMsg,
+              ...(fallbackUsed ? { fallbackUsed: true } : {}),
+            };
+            settle({
+              kind: event.reason === 'aborted' ? 'aborted' : 'error',
+              usage: event.error.usage,
+            });
+            emitOutcome(callOutcome);
+            let finalMsg = errorMsg;
+            if (event.reason !== 'aborted' && resilience?.normalizeErrorMessage) {
+              try {
+                const normalized = resilience.normalizeErrorMessage(callOutcome);
+                if (normalized) finalMsg = normalized;
+              } catch {
+                // Error normalization must never interrupt stream failure delivery.
+              }
+            }
+            if (finalMsg !== event.error.errorMessage) {
+              forwarded = {
+                ...event,
+                error: {
+                  ...event.error,
+                  errorMessage: finalMsg,
+                },
+              };
+            }
+            finished = true;
+          }
+
+          output.push(forwarded);
+        }
+      };
+
       void (async () => {
         try {
-          for await (const event of source) {
-            if (finished) continue;
-            if ('partial' in event) partial = event.partial;
-            if (!firstVisibleOutput && event.type === 'text_delta') {
-              firstVisibleOutput = true;
-              report((value) => value.firstVisibleOutput?.(Date.now()));
-            }
-            if (event.type === 'done') {
-              settle({ kind: 'done', usage: event.message.usage });
-              finished = true;
-            } else if (event.type === 'error') {
-              settle({
-                kind: event.reason === 'aborted' ? 'aborted' : 'error',
-                usage: event.error.usage,
-              });
-              finished = true;
-            }
-            let forwarded = event;
-            if (event.type === 'done') {
-              const message = { ...event.message } as AssistantMessage & {
-                __opendot_trace_id?: string;
-              };
-              delete message.__opendot_trace_id;
-              try {
-                const trace = requestStarted
-                  ? observation?.completedTraceId?.()
-                  : undefined;
-                if (trace && /^[0-9a-f]{32}$/.test(trace))
-                  message.__opendot_trace_id = trace;
-              } catch {
-                /* Observation cannot block the model. */
-              }
-              forwarded = { ...event, message };
-            }
-            output.push(
-              forwarded.type === 'error' && failureCode
-                ? {
-                    ...forwarded,
-                    error: {
-                      ...forwarded.error,
-                      errorMessage: `${forwarded.error.errorMessage ?? 'Connection error'} [${failureCode}]`,
-                    },
-                  }
-                : forwarded,
-            );
-          }
+          await pumpEvents(source, model.id, true, false);
         } catch (error) {
           fail(
             options?.signal?.aborted ? 'aborted' : 'error',

@@ -1,14 +1,27 @@
-import type {
-  SDKAssistantMessageError,
-  SDKRateLimitInfo,
-} from '@anthropic-ai/claude-agent-sdk';
 import type { IpcInputMessage } from './ipc-delivery.js';
 
 export type ProviderLimitScope = 'account' | 'model';
 
-export type ProviderRateLimitType = NonNullable<
-  SDKRateLimitInfo['rateLimitType']
->;
+export type ProviderRateLimitType =
+  | 'five_hour'
+  | 'seven_day'
+  | 'seven_day_opus'
+  | 'seven_day_sonnet'
+  | 'seven_day_overage_included'
+  | 'overage'
+  | (string & {});
+
+export type ProviderAssistantError =
+  | 'authentication_failed'
+  | 'oauth_org_not_allowed'
+  | 'billing_error'
+  | 'rate_limit'
+  | 'overloaded'
+  | 'model_not_found'
+  | 'server_error'
+  | 'invalid_request'
+  | 'max_output_tokens'
+  | (string & {});
 
 const MODEL_LIMIT_LABELS = new Set(['opus', 'sonnet', 'fable 5']);
 const ACCOUNT_LIMIT_LABELS = new Set([
@@ -22,10 +35,9 @@ const ACCOUNT_LIMIT_LABELS = new Set([
 ]);
 
 /**
- * `seven_day_overage_included` is the rateLimitType emitted by current Claude
- * Code for the Fable 5 model-specific limit. It therefore belongs with the
- * explicit Opus/Sonnet model limits: callers may switch models, but must not
- * quarantine the whole OAuth profile.
+ * `seven_day_overage_included` is the rateLimitType emitted for model-specific
+ * quota walls. Callers may switch models, but must not quarantine the whole
+ * provider profile.
  */
 export function classifyProviderRateLimitType(
   rateLimitType: ProviderRateLimitType | undefined,
@@ -39,8 +51,6 @@ export function classifyProviderRateLimitType(
     case 'seven_day':
     case 'overage':
     default:
-      // A rejected structured event is authoritative even when an older SDK
-      // omits the type. Unknown/absent types must fail safe as account-wide.
       return 'account';
   }
 }
@@ -55,11 +65,8 @@ function hasKnownNoticeTail(tail: string): boolean {
 }
 
 /**
- * Text fallback for older Claude Code versions which do not expose
- * `rate_limit_event`. The banner must begin with a known Claude phrase and
- * use an explicit account/model label. Arbitrary qualifiers are intentionally
- * rejected: short normal replies such as "You've reached your storage limit"
- * must never change provider health.
+ * Anchored text detector for standalone limit banners. Arbitrary qualifiers
+ * are rejected so normal technical replies never trip provider health.
  */
 export function classifyProviderLimitNotice(
   result: string | null,
@@ -118,12 +125,6 @@ export type ProviderLimitAction =
   | 'model_fallback'
   | 'surface_result';
 
-/**
- * Resolve one SDK result using a structured rejection when present. Keeping
- * this policy pure makes the two safety properties explicit and testable:
- * unknown account banners still quarantine the account, while a model wall
- * with no configured fallback remains visible to the user.
- */
 export function decideProviderLimitAction(input: {
   structuredRejection?: { rateLimitType?: ProviderRateLimitType };
   result: string | null;
@@ -144,12 +145,11 @@ export function decideProviderLimitAction(input: {
   return { scope: null, action: 'none' };
 }
 
-/** Keep this deliberately strict; a match triggers a transparent model retry. */
 export function isProviderLimitNotice(result: string | null): boolean {
   return classifyProviderLimitNotice(result) !== null;
 }
 
-const ACCOUNT_PROVIDER_ASSISTANT_ERRORS = new Set<SDKAssistantMessageError>([
+const ACCOUNT_PROVIDER_ASSISTANT_ERRORS = new Set<string>([
   'authentication_failed',
   'oauth_org_not_allowed',
   'billing_error',
@@ -159,16 +159,153 @@ const ACCOUNT_PROVIDER_ASSISTANT_ERRORS = new Set<SDKAssistantMessageError>([
   'server_error',
 ]);
 
-/**
- * Third-party Anthropic-compatible endpoints can emit an AssistantMessage
- * carrying `error` without ever following it with rate_limit_event/result.
- * Treat provider/account failures as terminal control-plane signals instead of
- * waiting indefinitely for a Result that may never arrive.
- */
 export function isAccountProviderAssistantError(
-  error: SDKAssistantMessageError | undefined,
-): error is SDKAssistantMessageError {
+  error: ProviderAssistantError | undefined,
+): error is ProviderAssistantError {
   return !!error && ACCOUNT_PROVIDER_ASSISTANT_ERRORS.has(error);
+}
+
+export interface PiProviderErrorDecision {
+  scope: 'account' | 'model' | 'request';
+  category:
+    | 'rate_limit'
+    | 'overloaded'
+    | 'quota_exhausted'
+    | 'auth_error'
+    | 'region_blocked'
+    | 'model_not_found'
+    | 'context_overflow'
+    | 'network_transient'
+    | 'invalid_request';
+  shouldFallbackModel: boolean;
+  shouldReportProviderFailure: boolean;
+}
+
+/**
+ * Classify a Pi Coding Agent runner error into blast radius and control action.
+ * Never quarantines the provider for context overflow or invalid request inputs.
+ */
+export function classifyPiProviderError(
+  errorText: string | null | undefined,
+): PiProviderErrorDecision {
+  const text = (errorText ?? '').trim();
+  const banner = classifyProviderLimitNotice(text);
+  if (banner === 'model') {
+    return {
+      scope: 'model',
+      category: 'rate_limit',
+      shouldFallbackModel: true,
+      shouldReportProviderFailure: false,
+    };
+  }
+  if (banner === 'account') {
+    return {
+      scope: 'account',
+      category: 'quota_exhausted',
+      shouldFallbackModel: false,
+      shouldReportProviderFailure: true,
+    };
+  }
+
+  const lower = text.toLowerCase();
+  if (
+    /context[_ ]length[_ ]exceeded|maximum context length|prompt is too long|too many tokens|input is too long|exceeds the context limit|request too large|max[_ ]tokens[_ ]exceeded|\b413\b/.test(
+      lower,
+    )
+  ) {
+    return {
+      scope: 'request',
+      category: 'context_overflow',
+      shouldFallbackModel: false,
+      shouldReportProviderFailure: false,
+    };
+  }
+  if (
+    /model[^\n]{0,40}(not available|not found|not support|does not exist|deprecated)|no such model|unknown model|invalid model|\b404\b[^\n]{0,40}model/.test(
+      lower,
+    )
+  ) {
+    return {
+      scope: 'model',
+      category: 'model_not_found',
+      shouldFallbackModel: true,
+      shouldReportProviderFailure: false,
+    };
+  }
+  if (
+    /not available in your country|unsupported country|country, region, or territory not supported/.test(
+      lower,
+    )
+  ) {
+    return {
+      scope: 'account',
+      category: 'region_blocked',
+      shouldFallbackModel: false,
+      shouldReportProviderFailure: true,
+    };
+  }
+  if (
+    /quota\s+(exceeded|exhausted)|insufficient[_ ]?quota|billing\s+(error|issue|limit)|credits?\s+(exhausted|insufficient)|\b402\b/.test(
+      lower,
+    )
+  ) {
+    return {
+      scope: 'account',
+      category: 'quota_exhausted',
+      shouldFallbackModel: false,
+      shouldReportProviderFailure: true,
+    };
+  }
+  if (
+    /\b(401|403)\b|unauthorized|forbidden|invalid[_ -]?api[_ -]?key|authentication\s*(failed|error|required)?/.test(
+      lower,
+    )
+  ) {
+    return {
+      scope: 'account',
+      category: 'auth_error',
+      shouldFallbackModel: false,
+      shouldReportProviderFailure: true,
+    };
+  }
+  if (/\b(529|503)\b|\boverloaded\b|service unavailable/.test(lower)) {
+    return {
+      scope: 'account',
+      category: 'overloaded',
+      shouldFallbackModel: false,
+      shouldReportProviderFailure: true,
+    };
+  }
+  if (
+    /\b429\b|rate[_ ]?limit|too many requests|requests per minute|tokens per minute/.test(
+      lower,
+    )
+  ) {
+    return {
+      scope: 'account',
+      category: 'rate_limit',
+      shouldFallbackModel: false,
+      shouldReportProviderFailure: true,
+    };
+  }
+  if (
+    /\b(408|500|502|504)\b|timeout|timed out|econnreset|econnrefused|etimedout|enotfound|connection error/.test(
+      lower,
+    )
+  ) {
+    return {
+      scope: 'account',
+      category: 'network_transient',
+      shouldFallbackModel: false,
+      shouldReportProviderFailure: true,
+    };
+  }
+  return {
+    scope: 'request',
+    category: 'invalid_request',
+    shouldFallbackModel: false,
+    shouldReportProviderFailure: false,
+  };
 }
 
 /**
@@ -232,11 +369,6 @@ function inputFromMessages(messages: IpcInputMessage[]): {
   };
 }
 
-/**
- * Tracks the exact input and transcript anchor of the SDK turn that will
- * complete next. It deliberately does not own receipt completion; the existing
- * IpcTurnDeliveryTracker remains the single authority for ACK semantics.
- */
 export class ProviderFallbackTurnLedger {
   private current: {
     prompt: string;
@@ -263,7 +395,6 @@ export class ProviderFallbackTurnLedger {
     this.nextResumeAt = input.resumeAt;
   }
 
-  /** Call when an idle stream accepts the first message of its next turn. */
   acceptCurrentTurn(messages: IpcInputMessage[]): void {
     this.current = {
       ...inputFromMessages(messages),
@@ -272,7 +403,6 @@ export class ProviderFallbackTurnLedger {
     };
   }
 
-  /** Advance the transcript anchor after one healthy SDK result. */
   completeHealthyTurn(input: {
     sessionId?: string;
     resumeAt?: string;

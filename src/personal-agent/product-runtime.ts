@@ -156,6 +156,7 @@ import type { NewMessage, ClaimedTaskRun } from '../types.js';
 import path from 'node:path';
 import { Type } from '@earendil-works/pi-ai';
 import {
+  CompactionTask,
   createRegistry,
   defineExtension,
   defineTool,
@@ -171,6 +172,7 @@ import {
   getRegisteredGroup,
   getWorkspaceAgentProfileId,
   getAgentProfileForUser,
+  peekAgentProfileForWorkspace,
   getUserById,
   getMessageText,
   storeMessageDirect,
@@ -189,11 +191,37 @@ import { mcpDigest } from '../mcp-contract.js';
 import { codingMcp } from './coding-mcp-service.js';
 import { getSystemSettings } from '../runtime-config.js';
 import {
-  attachFrozenMem0Context,
   awaitPendingMem0PrivateRecall,
   freezeMem0PrivateRecall,
   frozenMem0ContextForGeneration,
 } from '../mem0-private-recall.js';
+import {
+  attachUntrustedTurnBlocks,
+  extractLatestUserQueryText,
+  rekeyGenerationFrames,
+  type UntrustedTurnBlock,
+} from './turn-context.js';
+import {
+  buildDurableWorkspaceMemorySnapshotBlock,
+  createDurableWorkspaceMemoryTools,
+  DURABLE_WORKSPACE_MEMORY_WRITE_TOOLS,
+} from './durable-workspace-memory.js';
+import {
+  createDurableEffectiveSkillsTools,
+  renderEffectiveSkillsIndexBlock,
+  resolveDurableEffectiveSkills,
+} from './durable-effective-skills.js';
+import {
+  createDurableAfterToolOffloader,
+  createDurableBeforeCompactHandler,
+  createDurableReadToolOutputTool,
+  createDurableToolOutputStore,
+  DURABLE_CONTEXT_ENGINEERING_TOOLS,
+} from './durable-context-engineering.js';
+import { createDurableToolMiddleware } from './durable-tool-middleware.js';
+import { resolveEffectiveAgentProfile } from '../agent-profile-runtime.js';
+import { resolveCompactionPolicy } from '../context-engineering/compaction-policy.js';
+import { applyMicroCompaction } from '../context-engineering/micro-compaction.js';
 import {
   armMem0PrivateCapture,
   finalizeMem0PrivateCapture,
@@ -1321,7 +1349,8 @@ export class ProductRuntimeService {
     const messagesDigest = (messages: unknown) =>
       createHash('sha256').update(JSON.stringify(messages)).digest('hex');
     const deviceImages = new EphemeralDeviceImages();
-    const { models, model, instructions, visionInput } = createProductModels(
+    const { models, model, contextWindow, instructions, visionInput } =
+      createProductModels(
       runtime,
       authorize,
       (context, request) => {
@@ -2406,17 +2435,91 @@ export class ProductRuntimeService {
         }
       },
     });
+    const workspaceMemoryTools =
+      !isChild && !isPrivateHome
+        ? createDurableWorkspaceMemoryTools({
+            sessionId,
+            ownerUserId: runtime.owner_user_id,
+            workspaceJid: runtime.workspace_jid,
+            authorizeTool,
+            allowWrite: () =>
+              !assertGoalExecution(sessionId) &&
+              !memberSessionLease(sessionId) &&
+              !groupSessionOrigin(sessionId) &&
+              !botHandoffToolCapabilities(sessionId),
+          })
+        : undefined;
+    const effectiveSkillTools =
+      !isChild && !isPrivateHome
+        ? createDurableEffectiveSkillsTools({
+            ownerUserId: runtime.owner_user_id,
+            workspaceJid: runtime.workspace_jid,
+            groupFolder: runtime.group_folder,
+            authorizeTool,
+          })
+        : [];
+    const resolveSessionCompactionPolicy = () => {
+      if (memberSessionLease(sessionId)) {
+        return resolveCompactionPolicy({
+          enabled: false,
+          contextWindow,
+        });
+      }
+      const currentProfile = resolveEffectiveAgentProfile(
+        peekAgentProfileForWorkspace(runtime.group_folder, runtime.owner_user_id),
+      );
+      const contextPolicy = currentProfile?.runtime_policy?.context;
+      return resolveCompactionPolicy({
+        enabled: true,
+        contextWindow,
+        autoCompactPercentage: contextPolicy?.auto_compact_percentage,
+        autoCompactWindow: contextPolicy?.auto_compact_window,
+      });
+    };
+    const toolOutputStore =
+      !isChild && !isPrivateHome
+        ? createDurableToolOutputStore(sessionId)
+        : undefined;
+    const readToolOutputTool = toolOutputStore
+      ? createDurableReadToolOutputTool({
+          store: toolOutputStore,
+          authorizeTool,
+        })
+      : undefined;
     const productTools = isChild
       ? []
       : isPrivateHome
         ? [readHomeFile, writeHomeFile]
-        : [read, artifact, personalMemory, devices, deviceRead];
-    const selectBaseTools = () => {
-      const capabilities = memberSessionLease(sessionId)
+        : [
+            read,
+            artifact,
+            personalMemory,
+            devices,
+            deviceRead,
+            ...(workspaceMemoryTools?.readTools ?? []),
+            ...(workspaceMemoryTools?.writeTools ?? []),
+            ...effectiveSkillTools,
+            ...(readToolOutputTool ? [readToolOutputTool] : []),
+          ];
+    const resolveCapabilities = () =>
+      memberSessionLease(sessionId)
         ? (JSON.parse(
             assertMemberAuthority(sessionId).grant.tool_capabilities,
           ) as string[])
         : botHandoffToolCapabilities(sessionId);
+    const selectBaseTools = () => {
+      const capabilities = resolveCapabilities();
+      const blockedWriteTools = assertGoalExecution(sessionId)
+        ? new Set<string>(DURABLE_WORKSPACE_MEMORY_WRITE_TOOLS)
+        : undefined;
+      return productTools.filter(
+        (tool) =>
+          (!capabilities || capabilities.includes(tool.name)) &&
+          !blockedWriteTools?.has(tool.name),
+      );
+    };
+    const registryToolsForSession = () => {
+      const capabilities = resolveCapabilities();
       return productTools.filter(
         (tool) => !capabilities || capabilities.includes(tool.name),
       );
@@ -2448,16 +2551,60 @@ export class ProductRuntimeService {
     const tools = memberSessionLease(sessionId)
       ? [...baseTools, ...peerTools]
       : baseTools;
+    const afterToolOffloader = toolOutputStore
+      ? createDurableAfterToolOffloader({
+          store: toolOutputStore,
+          canOfferReadTool: () => {
+            const capabilities = resolveCapabilities();
+            return (
+              !capabilities ||
+              DURABLE_CONTEXT_ENGINEERING_TOOLS.every((name) =>
+                capabilities.includes(name),
+              )
+            );
+          },
+        })
+      : undefined;
+    const beforeCompact = createDurableBeforeCompactHandler({
+      sessionId,
+      modelRef: model,
+      contextWindow,
+      isCollaborationTree: () =>
+        process.env.COLLABORATION_THREADS_V1 === 'true' &&
+        !!mailboxThreadContext(sessionId, runtime.owner_user_id),
+      onReceipt: (receipt) => {
+        logger.info(
+          { sessionId, compactionReceipt: receipt },
+          'Durable structured compaction completed',
+        );
+      },
+    });
+    const durableToolMiddleware = createDurableToolMiddleware({
+      sessionId,
+      isChild,
+      onAudit: (record) => {
+        if (
+          record.decision === 'block' ||
+          record.riskTier === 'T2_EXTERNAL_EFFECT' ||
+          record.riskTier === 'T3_DESTRUCTIVE'
+        ) {
+          logger.info(
+            { sessionId, toolAudit: record },
+            'Durable tool middleware audit',
+          );
+        }
+      },
+    });
     const extension = defineExtension({
       name: 'miniclaw-product-session',
       // Definition availability is not permission: Group tools are selected
       // from the active immutable grant per lease and reauthorized on execute.
       tools: groupSessionOrigin(sessionId)
         ? [...productTools, ...peerTools]
-        : baseTools,
+        : [...registryToolsForSession(), ...collaborationTools],
       hooks: [
         hook(ToolTask, {
-          beforeTool: async (call, api) => {
+          beforeTool: async (call, api, context) => {
             const tree =
               process.env.COLLABORATION_THREADS_V1 === 'true'
                 ? mailboxThreadContext(sessionId, runtime.owner_user_id)
@@ -2479,6 +2626,12 @@ export class ProductRuntimeService {
                 now: new Date().toISOString(),
               });
             }
+            const mwDecision = await durableToolMiddleware.beforeTool(
+              call,
+              api,
+              context,
+            );
+            if (mwDecision?.block) return mwDecision;
             if (!getHostObservability()) return undefined;
             // Telemetry is optional and must never block a tool, even when
             // provenance is unavailable or a previous attempt was aborted.
@@ -2514,7 +2667,7 @@ export class ProductRuntimeService {
             }
             return undefined;
           },
-          afterTool: (_call, result, api) => {
+          afterTool: async (call, result, api, context) => {
             const entry = toolObservations.get(Number(api.taskId));
             toolObservations.delete(Number(api.taskId));
             if (entry) {
@@ -2531,13 +2684,27 @@ export class ProductRuntimeService {
                 /* Observation must not affect the business task. */
               }
             }
-            return undefined;
+            const mwResult =
+              (await durableToolMiddleware.afterTool(
+                call,
+                result,
+                api,
+                context,
+              )) ?? result;
+            return (
+              (await afterToolOffloader?.(call, mwResult, api, context)) ??
+              mwResult
+            );
           },
+        }),
+        hook(CompactionTask, {
+          beforeCompact,
         }),
         hook(GenerationTask, {
           beforeRequest: async (request, api, context) => {
             authorize();
             await mcpBridge?.beforeRequest?.(request, api, context);
+            durableToolMiddleware.observeGenerationMessages(request.messages);
             memberFrames.clear();
             observationFrames.clear();
             collaborationFrames.clear();
@@ -2679,8 +2846,26 @@ export class ProductRuntimeService {
               !memberSessionLease(sessionId) &&
               !groupSessionOrigin(sessionId) &&
               !isChild &&
-              !isPrivateHome
+              !isPrivateHome &&
+              !botHandoffToolCapabilities(sessionId)
             ) {
+              const blocks: UntrustedTurnBlock[] = [];
+              try {
+                const query = extractLatestUserQueryText(request.messages);
+                const snapshotBlock = buildDurableWorkspaceMemorySnapshotBlock({
+                  ownerUserId: runtime.owner_user_id,
+                  workspaceJid: runtime.workspace_jid,
+                  query,
+                });
+                if (snapshotBlock) {
+                  blocks.push({
+                    tag: 'workspace_memory_snapshot',
+                    content: snapshotBlock,
+                  });
+                }
+              } catch {
+                // Optional workspace memory never blocks generation.
+              }
               try {
                 const source = await adapter.productGenerationSource(
                   api.conversationId,
@@ -2697,37 +2882,74 @@ export class ProductRuntimeService {
                     ).content,
                 );
                 if (memory) {
-                  authorize();
-                  // Recall is untrusted historical data. It must enter the
-                  // user turn, never the system/developer instruction channel.
-                  const messages = attachFrozenMem0Context(
-                    request.messages,
-                    memory,
-                  );
-                  // The model observer receives the final context. Keep the
-                  // native generation identity, but key it by that context
-                  // after the authorized memory transformation.
-                  try {
-                    const originalDigest = messagesDigest(
-                      normalizeContext({ messages: [...request.messages] })
-                        .messages,
-                    );
-                    const identity = observationFrames.get(originalDigest);
-                    if (identity) {
-                      const finalDigest = messagesDigest(
-                        normalizeContext({ messages: [...messages] }).messages,
-                      );
-                      observationFrames.delete(originalDigest);
-                      observationFrames.set(finalDigest, identity);
-                    }
-                  } catch {
-                    // Never export an unbound trace; recall still reaches the model.
-                    observationFrames.clear();
-                  }
-                  return { messages };
+                  blocks.push({
+                    tag: 'mem0_private_recall',
+                    content: memory.content,
+                  });
                 }
               } catch {
                 // Optional memory never blocks the original generation.
+              }
+              try {
+                const { manifest, descriptions } =
+                  resolveDurableEffectiveSkills({
+                    ownerUserId: runtime.owner_user_id,
+                    workspaceJid: runtime.workspace_jid,
+                    groupFolder: runtime.group_folder,
+                  });
+                const skillsIndex = renderEffectiveSkillsIndexBlock(
+                  manifest,
+                  descriptions,
+                );
+                if (skillsIndex) {
+                  blocks.push({
+                    tag: 'effective_skills_index',
+                    content: skillsIndex,
+                  });
+                }
+              } catch {
+                // Optional skill index never blocks generation.
+              }
+              let nextMessages =
+                blocks.length > 0
+                  ? attachUntrustedTurnBlocks(request.messages, blocks)
+                  : [...request.messages];
+              let mutated = blocks.length > 0;
+              if (!tree) {
+                const micro = applyMicroCompaction(nextMessages, {
+                  triggerTokens:
+                    resolveSessionCompactionPolicy().microCompactTriggerTokens,
+                });
+                if (micro.applied) {
+                  nextMessages = micro.messages;
+                  mutated = true;
+                }
+              }
+              if (mutated) {
+                authorize();
+                // Untrusted historical memory and skill catalogs enter only the
+                // current user turn, and micro-compaction only prunes old tool
+                // outputs above the soft budget watermark. Keep all digest-keyed
+                // generation frames aligned with the final normalized context.
+                try {
+                  const originalDigest = messagesDigest(
+                    normalizeContext({ messages: [...request.messages] })
+                      .messages,
+                  );
+                  const finalDigest = messagesDigest(
+                    normalizeContext({ messages: [...nextMessages] })
+                      .messages,
+                  );
+                  rekeyGenerationFrames(originalDigest, finalDigest, {
+                    memberFrames,
+                    observationFrames,
+                    collaborationFrames,
+                  });
+                } catch {
+                  // Never export an unbound trace; context still reaches the model.
+                  observationFrames.clear();
+                }
+                return { messages: nextMessages };
               }
             }
             return undefined;
@@ -2755,7 +2977,14 @@ export class ProductRuntimeService {
           return memberSessionLease(sessionId) ? ('all' as const) : undefined;
         },
         get compaction() {
-          return memberSessionLease(sessionId) ? { enabled: false } : undefined;
+          if (memberSessionLease(sessionId)) return { enabled: false };
+          const resolved = resolveSessionCompactionPolicy();
+          return {
+            enabled: resolved.enabled,
+            reserveTokens: resolved.reserveTokens,
+            keepRecentTokens: resolved.keepRecentTokens,
+            backgroundTokens: resolved.backgroundTokens,
+          };
         },
       },
       authorizeConversationCreation: authorize,
@@ -3128,7 +3357,8 @@ export class ProductRuntimeService {
       const syncGroupContract = async () => {
         const origin = groupSessionOrigin(sessionId);
         const member = memberSessionLease(sessionId),
-          key = `${member ? `member:${member.id}` : 'serial'}:${JSON.stringify(mcp?.grants() ?? [])}`;
+          goalMode = assertGoalExecution(sessionId) ? 'goal-ro' : 'rw',
+          key = `${member ? `member:${member.id}` : 'serial'}:${goalMode}:${JSON.stringify(mcp?.grants() ?? [])}`;
         if (configuredContract === key) return;
         authorize();
         const base = [...selectBaseTools(), ...collaborationTools];

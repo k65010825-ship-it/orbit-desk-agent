@@ -65,6 +65,43 @@ export function pluginSkillLayers(
   }));
 }
 
+export interface BuildEffectiveSkillLayersOptions {
+  builtinRoot?: string;
+  hostRoot?: string;
+  includeHost?: boolean;
+  projectRoot?: string;
+  managedRoot?: string;
+  workspaceRoot?: string;
+  pluginLayers?: EffectiveSkillLayer[];
+}
+
+/**
+ * Build canonical lowest-to-highest Effective Skill layers shared across
+ * capability preview, Coding Agent context, and Durable runtime.
+ */
+export function buildEffectiveSkillLayers(
+  options: BuildEffectiveSkillLayersOptions,
+): EffectiveSkillLayer[] {
+  return [
+    ...(options.builtinRoot
+      ? [{ source: 'builtin' as const, root: options.builtinRoot }]
+      : []),
+    ...(options.includeHost !== false && options.hostRoot
+      ? [{ source: 'host' as const, root: options.hostRoot }]
+      : []),
+    ...(options.projectRoot
+      ? [{ source: 'project' as const, root: options.projectRoot }]
+      : []),
+    ...(options.managedRoot
+      ? [{ source: 'managed' as const, root: options.managedRoot }]
+      : []),
+    ...(options.workspaceRoot
+      ? [{ source: 'workspace' as const, root: options.workspaceRoot }]
+      : []),
+    ...(options.pluginLayers ?? []),
+  ];
+}
+
 const SKILL_HASH_IGNORED_ENTRIES = new Set([
   '.DS_Store',
   '.cache',

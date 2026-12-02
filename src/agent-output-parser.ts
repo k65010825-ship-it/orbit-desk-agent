@@ -9,6 +9,13 @@ import type { Readable } from 'stream';
 import { getSystemSettings } from './runtime-config.js';
 import { logger } from './logger.js';
 import type { ContainerOutput } from './container-runner.js';
+import {
+  classifyModelFailure,
+  classifyProviderLimitNotice,
+  type ProviderLimitScope,
+} from './model-failure-classifier.js';
+
+export { classifyProviderLimitNotice, type ProviderLimitScope };
 
 // Sentinel markers for robust output parsing (must match agent-runner)
 export const OUTPUT_START_MARKER = '---MINICLAW_OUTPUT_START---';
@@ -948,88 +955,6 @@ const API_ERROR_PATTERNS = [
  * never make the whole provider profile unhealthy.
  */
 
-export type ProviderLimitScope = 'account' | 'model';
-
-const MODEL_LIMIT_LABELS = new Set(['opus', 'sonnet', 'fable 5']);
-const ACCOUNT_LIMIT_LABELS = new Set([
-  '',
-  'session',
-  'weekly',
-  'usage',
-  'monthly spend',
-  'org monthly',
-  'organization monthly',
-]);
-
-function hasKnownClaudeLimitNoticeTail(tail: string): boolean {
-  const normalized = tail.trim();
-  if (!normalized || /^[.!]$/.test(normalized)) return true;
-  if (/^[.!]?\s*\/model\s+to\s+switch\s+models?[.!]?$/i.test(normalized)) {
-    return true;
-  }
-  return /^[.!]?\s*(?:[·•—–-]\s*)?resets?\b.{0,160}$/i.test(normalized);
-}
-
-/**
- * Classify a textual Claude limit banner by blast radius. This is only a
- * compatibility fallback for older agent-runner/CLI builds; current runners
- * emit an explicit providerFailure from the SDK's structured rate_limit_event.
- *
- * Keep the grammar anchored and label-based. This function runs on normal
- * assistant replies, so accepting an arbitrary word before "limit" would turn
- * "You've reached your storage limit" into an account quarantine.
- */
-export function classifyProviderLimitNotice(
-  result: string | null,
-): ProviderLimitScope | null {
-  if (!result) return null;
-  const normalized = result.trim().replace(/\s+/g, ' ');
-  if (!normalized || normalized.length > 400) return null;
-
-  const direct = normalized.match(
-    /^you(?:'ve| have)\s+(?:hit|reached)\s+your(?:\s+(session|weekly|usage|monthly\s+spend|org\s+monthly|organization\s+monthly|opus|sonnet|fable\s+5))?\s+limit\b(.*)$/i,
-  );
-  if (direct && hasKnownClaudeLimitNoticeTail(direct[2] ?? '')) {
-    const label = (direct[1] ?? '').toLowerCase().replace(/\s+/g, ' ');
-    if (MODEL_LIMIT_LABELS.has(label)) return 'model';
-    if (ACCOUNT_LIMIT_LABELS.has(label)) return 'account';
-  }
-
-  if (/^you(?:'re| are)\s+out\s+of\s+extra\s+usage\b(.*)$/i.test(normalized)) {
-    const tail = normalized.replace(
-      /^you(?:'re| are)\s+out\s+of\s+extra\s+usage\b/i,
-      '',
-    );
-    return hasKnownClaudeLimitNoticeTail(tail) ? 'account' : null;
-  }
-  if (
-    /^(?:claude\s+)?usage\s+limit\s+reached\b(?:[.!]?\s+your\s+(?:usage\s+)?limit\s+will\s+reset(?:\s+at)?\b.{0,160})?[.!]?$/i.test(
-      normalized,
-    )
-  ) {
-    return 'account';
-  }
-  if (
-    /^upgrade\s+to\s+(?:increase|raise)\s+your\s+usage\s+limit\b(.*)$/i.test(
-      normalized,
-    )
-  ) {
-    const tail = normalized.replace(
-      /^upgrade\s+to\s+(?:increase|raise)\s+your\s+usage\s+limit\b/i,
-      '',
-    );
-    return hasKnownClaudeLimitNoticeTail(tail) ? 'account' : null;
-  }
-  if (
-    /^your\s+(?:usage\s+)?limit\s+will\s+reset(?:\s+at)?\b.{0,160}$/i.test(
-      normalized,
-    )
-  ) {
-    return 'account';
-  }
-  return null;
-}
-
 /**
  * Classify whether stderr output indicates an API-level error
  * (provider unreachable, auth failure, rate limit, etc.)
@@ -1039,7 +964,21 @@ export function classifyProviderLimitNotice(
  */
 export function isApiError(stderr: string): boolean {
   if (!stderr) return false;
-  return API_ERROR_PATTERNS.some((pattern) => pattern.test(stderr));
+  const classified = classifyModelFailure({ message: stderr });
+  if (classified.category === 'context_overflow') {
+    return false;
+  }
+  if (API_ERROR_PATTERNS.some((pattern) => pattern.test(stderr))) {
+    return true;
+  }
+  return (
+    classified.scope === 'account' &&
+    classified.circuitBreakerImpact !== 'none' &&
+    (classified.category === 'region_blocked' ||
+      classified.category === 'quota_exhausted' ||
+      classified.category === 'rate_limit' ||
+      classified.category === 'overloaded')
+  );
 }
 
 /**

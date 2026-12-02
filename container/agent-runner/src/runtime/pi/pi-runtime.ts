@@ -15,6 +15,17 @@ import type {
   RuntimeSession,
   RuntimeSessionOptions,
 } from '../types.js';
+import { resolveCompactionPolicy } from '../../context-engineering/compaction-policy.js';
+import {
+  READ_TOOL_OUTPUT_TOOL_NAME,
+  SessionToolOutputStore,
+  sanitizeSessionStoreKey,
+} from '../../context-engineering/tool-output-offload.js';
+import {
+  createPiContextEngineeringExtension,
+  createPiReadToolOutputTool,
+} from '../../context-engineering/pi-context-extension.js';
+import { createPiToolMiddlewareExtension } from '../../tool-middleware/pi-tool-middleware-extension.js';
 import { resolvePiProvider } from './pi-provider.js';
 import { PiRuntimeSession } from './pi-session.js';
 
@@ -70,7 +81,62 @@ export class PiRuntimeAdapter implements AgentRuntime {
       apiKey: options.provider?.apiKey,
     });
 
+    const compactionPolicy = resolveCompactionPolicy({
+      enabled: options.autoCompactEnabled !== false,
+      contextWindow: modelResolution.model.contextWindow || 200_000,
+      autoCompactPercentage: options.autoCompactPercentage,
+      autoCompactWindow: options.autoCompactWindow,
+    });
+    settingsManager.applyOverrides({
+      compaction: {
+        enabled: compactionPolicy.enabled,
+        reserveTokens: compactionPolicy.reserveTokens,
+        keepRecentTokens: compactionPolicy.keepRecentTokens,
+      },
+    });
+
+    const offloadStore = new SessionToolOutputStore({
+      storeDir: path.join(
+        options.sessionDir,
+        'tool-offloads',
+        sanitizeSessionStoreKey(options.sessionId || 'default'),
+      ),
+      sessionId: options.sessionId || 'default',
+    });
+    const readToolOutputTool = createPiReadToolOutputTool(offloadStore);
+    const toolAliases: Record<string, string> = {
+      Bash: 'bash',
+      Read: 'read',
+      Write: 'write',
+      Edit: 'edit',
+      Glob: 'find',
+      Grep: 'grep',
+      Task: 'Agent',
+      TaskOutput: 'get_subagent_result',
+      TaskStop: 'steer_subagent',
+    };
+    const excludedTools = options.excludedTools?.map(
+      (name) => toolAliases[name] || name,
+    );
+    const canOfferReadTool = !(excludedTools ?? []).includes(
+      READ_TOOL_OUTPUT_TOOL_NAME,
+    );
     const eventBus = createEventBus();
+    const toolMiddleware = createPiToolMiddlewareExtension({
+      sessionId: options.sessionId || 'default',
+      eventBus,
+      currentDepth: options.subagentDepth ?? 0,
+      allowDestructive: options.allowDestructiveTools,
+    });
+    const extensionFactories = [
+      toolMiddleware.extension,
+      createPiContextEngineeringExtension({
+        store: offloadStore,
+        policy: compactionPolicy,
+        canOfferReadTool,
+      }),
+    ];
+
     const extensionPaths = [...(options.extensionPaths ?? [])];
     const subagentsExtension = resolveSubagentsExtension();
     if (subagentsExtension && !extensionPaths.includes(subagentsExtension)) {
@@ -84,6 +150,7 @@ export class PiRuntimeAdapter implements AgentRuntime {
       systemPrompt: options.systemPrompt,
       additionalSkillPaths: options.skillPaths,
       additionalExtensionPaths: extensionPaths,
+      extensionFactories,
     });
     try {
       await resourceLoader.reload({ resolveProjectTrust: async () => true });
@@ -106,6 +173,7 @@ export class PiRuntimeAdapter implements AgentRuntime {
         systemPrompt: options.systemPrompt,
         additionalSkillPaths: options.skillPaths,
         additionalExtensionPaths: withoutSubagents,
+        extensionFactories,
       });
       await resourceLoader.reload({ resolveProjectTrust: async () => true });
     }
@@ -119,23 +187,15 @@ export class PiRuntimeAdapter implements AgentRuntime {
       : SessionManager.create(options.cwd, options.sessionDir, {
           ...(options.sessionId ? { id: options.sessionId } : {}),
         });
-    const customTools = (options.customTools ?? []) as ToolDefinition[];
-    const toolAliases: Record<string, string> = {
-      Bash: 'bash',
-      Read: 'read',
-      Write: 'write',
-      Edit: 'edit',
-      Glob: 'find',
-      Grep: 'grep',
-      Task: 'Agent',
-      TaskOutput: 'get_subagent_result',
-      TaskStop: 'steer_subagent',
-    };
+    const baseCustomTools = (options.customTools ?? []) as ToolDefinition[];
+    const customTools = canOfferReadTool
+      ? [...baseCustomTools, readToolOutputTool]
+      : baseCustomTools;
     const allowedNames = options.allowedTools ?? [];
     const selectedTools = options.allowedTools
       ? [
-          ...new Set(
-            allowedNames.flatMap((name) => {
+          ...new Set([
+            ...allowedNames.flatMap((name) => {
               if (name === 'mcp__miniclaw__*') {
                 return customTools
                   .filter((tool) => tool.name.startsWith('mcp__miniclaw__'))
@@ -143,7 +203,8 @@ export class PiRuntimeAdapter implements AgentRuntime {
               }
               return [toolAliases[name] || name];
             }),
-          ),
+            ...(canOfferReadTool ? [READ_TOOL_OUTPUT_TOOL_NAME] : []),
+          ]),
         ].filter(
           (name) =>
             ['read', 'bash', 'edit', 'write', 'find', 'grep', 'ls'].includes(
@@ -153,9 +214,6 @@ export class PiRuntimeAdapter implements AgentRuntime {
             ['Agent', 'get_subagent_result', 'steer_subagent'].includes(name),
         )
       : undefined;
-    const excludedTools = options.excludedTools?.map(
-      (name) => toolAliases[name] || name,
-    );
 
     const { session } = await createAgentSession({
       cwd: options.cwd,

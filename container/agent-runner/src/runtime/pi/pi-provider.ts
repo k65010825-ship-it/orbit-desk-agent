@@ -1,6 +1,7 @@
 import type { Model } from '@earendil-works/pi-ai';
 import { getModel } from '@earendil-works/pi-ai/compat';
 import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { resolveModelContextWindow } from '../../context-engineering/compaction-policy.js';
 
 export type PiProviderResolution = {
   providerId: string;
@@ -79,7 +80,10 @@ export async function resolvePiProvider(
           reasoning: api === 'anthropic-messages',
           input: ['text', 'image'],
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: 200_000,
+          contextWindow: resolveModelContextWindow(split.modelId, {
+            customWindow: process.env.MINICLAW_MODEL_CONTEXT_WINDOW,
+            defaultWindow: 200_000,
+          }),
           maxTokens: api === 'openai-completions' ? 8192 : 32_000,
         },
       ],

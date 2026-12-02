@@ -18,8 +18,11 @@ import {
   mergeMcpServerLayers,
   readMcpServersFile,
 } from './mcp-context.js';
-import { resolveEffectiveSkills } from './effective-skill-resolver.js';
-import { pluginSkillLayers } from './effective-skill-resolver.js';
+import {
+  buildEffectiveSkillLayers,
+  pluginSkillLayers,
+  resolveEffectiveSkills,
+} from './effective-skill-resolver.js';
 import { loadUserPlugins } from './plugin-utils.js';
 import { resolveHostSkillPolicy } from './agent-profile-policy.js';
 import {
@@ -150,34 +153,17 @@ export function buildAgentCapabilityPreview(options: {
   });
 
   const skillManifest = resolveEffectiveSkills({
-    layers: [
-      { source: 'builtin', root: path.join(DATA_DIR, 'builtin-skills') },
-      ...(hostSkillPolicy.mode !== 'disabled'
-        ? [
-            {
-              source: 'host' as const,
-              root: path.join(externalClaudeDir, 'skills'),
-            },
-          ]
-        : []),
-      {
-        source: 'project',
-        root: path.resolve(process.cwd(), 'container', 'skills'),
-      },
-      {
-        source: 'managed',
-        root: path.join(DATA_DIR, 'skills', profile.owner_user_id),
-      },
-      ...(workspaceDir
-        ? [
-            {
-              source: 'workspace' as const,
-              root: path.join(workspaceDir, '.claude', 'skills'),
-            },
-          ]
-        : []),
-      ...pluginSkillLayers(enabledPlugins),
-    ],
+    layers: buildEffectiveSkillLayers({
+      builtinRoot: path.join(DATA_DIR, 'builtin-skills'),
+      hostRoot: path.join(externalClaudeDir, 'skills'),
+      includeHost: hostSkillPolicy.mode !== 'disabled',
+      projectRoot: path.resolve(process.cwd(), 'container', 'skills'),
+      managedRoot: path.join(DATA_DIR, 'skills', profile.owner_user_id),
+      workspaceRoot: workspaceDir
+        ? path.join(workspaceDir, '.claude', 'skills')
+        : undefined,
+      pluginLayers: pluginSkillLayers(enabledPlugins),
+    }),
     managedPolicy: policy.skills,
     hostPolicy: hostSkillPolicy,
   });

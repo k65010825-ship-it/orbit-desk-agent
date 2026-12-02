@@ -6,6 +6,15 @@
  * can explain what happened without leaking credentials or raw payloads.
  */
 
+import {
+  classifyModelFailure,
+  extractHttpStatus,
+  sanitizeModelFailureText,
+  type ModelFailureAction,
+  type ModelFailureCategory,
+  type ModelFailureScope,
+} from '../model-failure-classifier.js';
+
 export type DurableFailureKind =
   | 'provider'
   | 'runtime'
@@ -23,48 +32,18 @@ export type DurableFailure = {
   retryable: boolean;
   /** Suggested next step, already localized. */
   hint: string;
+  /** Fine-grained failure category for circuit-breaker / compaction / routing. */
+  category?: ModelFailureCategory;
+  /** Failure blast radius ('account' | 'model' | 'request'). */
+  scope?: ModelFailureScope;
+  /** Parsed server backoff window in ms when reported via Retry-After. */
+  retryAfterMs?: number | null;
+  /** Recommended recovery action for the runtime orchestrator. */
+  recommendedAction?: ModelFailureAction;
 };
 
-const MAX_FAILURE_MESSAGE = 220;
-
 /** Remove credentials and control characters from a provider/runtime error. */
-export function sanitizeRuntimeFailureText(
-  value: unknown,
-  limit = MAX_FAILURE_MESSAGE,
-): string {
-  if (value === null || value === undefined) return '';
-  let text = String(value)
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!text) return '';
-  text = text
-    .replace(/\b(bearer)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
-    .replace(/\b(sk|pk|rk)-[A-Za-z0-9_-]{6,}/g, '[redacted]')
-    .replace(
-      /((?:api[_-]?key|access[_-]?token|secret|authorization|cookie)\s*[:=]\s*)[^\s,;]+/gi,
-      '$1[redacted]',
-    )
-    .replace(
-      /([?&](?:key|api[_-]?key|token|access[_-]?token|signature)=)[^&\s]+/gi,
-      '$1[redacted]',
-    )
-    // Opaque provider tokens; keep ordinary words and model ids intact.
-    .replace(/\b[A-Za-z0-9+/_-]{40,}={0,2}\b/g, '[redacted]');
-  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
-}
-
-function providerStatus(text: string): number | null {
-  const patterns = [
-    /\b(?:http|status(?:\s*code)?)[\s:=-]*(4\d\d|5\d\d)\b/i,
-    /\b(4\d\d|5\d\d)\s*(?:http|status)?\b/i,
-  ];
-  for (const pattern of patterns) {
-    const match = text.match(pattern);
-    if (match) return Number.parseInt(match[1], 10);
-  }
-  return null;
-}
+export const sanitizeRuntimeFailureText = sanitizeModelFailureText;
 
 function nonRetryableHint(): string {
   return '请检查模型配置、服务地区或网络设置后再试。';
@@ -74,41 +53,45 @@ function retryableHint(): string {
   return '可以稍后发送「重试」，或检查网络后重新发送上一条。';
 }
 
+function hintForClassification(input: {
+  category: ModelFailureCategory;
+  retryable: boolean;
+  retryAfterMs: number | null;
+}): string {
+  if (input.category === 'context_overflow') {
+    return '当前上下文超出模型窗口上限，请压缩上下文或缩短输入后再试。';
+  }
+  if (input.category === 'quota_exhausted') {
+    return '当前模型服务额度或配额已用尽，请检查账单配额或切换可用模型配置。';
+  }
+  if (input.category === 'rate_limit' && input.retryAfterMs !== null) {
+    const seconds = Math.max(1, Math.ceil(input.retryAfterMs / 1000));
+    return `请求触发限流，请约 ${seconds} 秒后发送「重试」，或切换备用模型。`;
+  }
+  return input.retryable ? retryableHint() : nonRetryableHint();
+}
+
 function providerFailure(
   message: string,
   status: number | null,
 ): DurableFailure {
-  const lower = message.toLowerCase();
-  const regionOrModel =
-    /not available in your country|region|unsupported country|model[^\n]{0,40}(not available|not found|not support)|no such model/.test(
-      lower,
-    );
-  const auth =
-    /unauthorized|forbidden|permission|invalid[ _-]?api[ _-]?key|authentication|access denied|quota exceeded|insufficient[ _-]?quota/.test(
-      lower,
-    );
-  const transient =
-    /rate limit|too many requests|timeout|timed out|temporarily|try again|econn|network|socket|502|503|504/.test(
-      lower,
-    );
-  const hardStatus =
-    status !== null &&
-    status >= 400 &&
-    status < 500 &&
-    status !== 408 &&
-    status !== 429;
+  const classified = classifyModelFailure({ message, status });
   const retryable =
-    status === 408 ||
-    status === 429 ||
-    (status !== null && status >= 500) ||
-    transient;
-  const nonRetryable = hardStatus || regionOrModel || auth;
+    classified.category === 'unknown' ? true : classified.retryable;
   return {
     kind: 'provider',
-    status,
+    status: classified.httpStatus,
     message,
-    retryable: nonRetryable ? false : retryable || status === null,
-    hint: nonRetryable ? nonRetryableHint() : retryableHint(),
+    retryable,
+    hint: hintForClassification({
+      category: classified.category,
+      retryable,
+      retryAfterMs: classified.retryAfterMs,
+    }),
+    category: classified.category,
+    scope: classified.scope,
+    retryAfterMs: classified.retryAfterMs,
+    recommendedAction: classified.recommendedAction,
   };
 }
 
@@ -132,10 +115,14 @@ export function classifyDurableFailure(
       message: message || '没有可用的模型配置',
       retryable: false,
       hint: '请先在设置中配置可用的模型，再重新发送。',
+      category: 'model_not_found',
+      scope: 'model',
+      retryAfterMs: null,
+      recommendedAction: 'terminal',
     };
   }
   if (normalized === 'model_error' || normalized === 'provider_error') {
-    const status = providerStatus(message);
+    const status = extractHttpStatus(message);
     return providerFailure(message || '模型服务返回错误', status);
   }
   if (normalized === 'stalled' || normalized === 'timeout') {
@@ -145,6 +132,10 @@ export function classifyDurableFailure(
       message: message || '长时间无响应',
       retryable: true,
       hint: retryableHint(),
+      category: 'network_transient',
+      scope: 'account',
+      retryAfterMs: null,
+      recommendedAction: 'retry_with_backoff',
     };
   }
   if (
@@ -173,7 +164,7 @@ export function classifyDurableFailure(
       hint: retryableHint(),
     };
   }
-  const status = providerStatus(message);
+  const status = extractHttpStatus(message);
   if (status !== null) return providerFailure(message, status);
   return {
     kind: message ? 'runtime' : 'unknown',
